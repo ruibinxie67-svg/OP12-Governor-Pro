@@ -157,9 +157,7 @@ fun GlassCard(
 
 @Composable
 fun TopBrandBar(
-    snapshot: TelemetrySnapshot,
-    user: UserProfile?,
-    onAvatarClick: () -> Unit
+    snapshot: TelemetrySnapshot
 ) {
     Row(
         modifier = Modifier
@@ -180,20 +178,10 @@ fun TopBrandBar(
                 .size(36.dp)
                 .clip(CircleShape)
                 .background(Brush.linearGradient(listOf(CyanNeon.copy(alpha = 0.35f), VioletNeon.copy(alpha = 0.35f))))
-                .border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape)
-                .clickable(onClick = onAvatarClick),
+                .border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            if (user != null) {
-                Text(
-                    user.nickname.take(1).uppercase(),
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = TextBright
-                )
-            } else {
-                Icon(Icons.Rounded.Person, contentDescription = "账号", tint = TextBright, modifier = Modifier.size(18.dp))
-            }
+            Icon(Icons.Rounded.Bolt, contentDescription = "OP12", tint = TextBright, modifier = Modifier.size(19.dp))
         }
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -465,8 +453,7 @@ fun FloatingLiquidDock(
         Triple(0, "驾驶舱", Icons.Rounded.Speed),
         Triple(1, "调频台", Icons.Rounded.Tune),
         Triple(2, "内核", Icons.Rounded.Memory),
-        Triple(3, "守护", Icons.Rounded.Shield),
-        Triple(4, "我的", Icons.Rounded.Person)
+        Triple(3, "守护", Icons.Rounded.Shield)
     )
     Row(
         modifier = modifier
@@ -523,7 +510,7 @@ fun OnboardingOverlay(onFinish: () -> Unit) {
     val pages = listOf(
         Triple(Icons.Rounded.Bolt, "原生长驻 Root 引擎", "彻底告别 WebView 发热与频繁派生进程。单条长驻管道直连内核，毫秒级响应，120Hz 丝滑零卡顿。"),
         Triple(Icons.Rounded.Tune, "一加 12 全栈硬件调度", "专为骁龙 8 Gen 3 四簇拓扑、Adreno 750 三通道调频、UAG/WALT 调度延迟与 UFS 闪存优化打造。"),
-        Triple(Icons.Rounded.VerifiedUser, "商业级安全兜底与联网", "首次启动自动备份出厂参数，支持安全模式锁定、一键还原、本地加密账号及云端版本实时检测。")
+        Triple(Icons.Rounded.VerifiedUser, "非对称一机一码保护", "内置 ECDSA-P256 硬件验签与强制联网准入，自动备份出厂参数，安全模式随时兜底。")
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -599,7 +586,7 @@ fun OnboardingOverlay(onFinish: () -> Unit) {
                 ) {
                     Icon(Icons.Rounded.RocketLaunch, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(if (pagerState.currentPage < 2) "下一步" else "立即开启驾驶舱", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
+                    Text(if (pagerState.currentPage < 2) "下一步" else "进入授权门禁", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
                 }
             }
         }
