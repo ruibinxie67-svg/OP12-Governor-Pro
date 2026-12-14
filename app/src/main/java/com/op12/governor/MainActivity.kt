@@ -39,10 +39,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Logout
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -81,8 +85,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -118,30 +121,55 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun OP12GovernorRoot() {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showSplash by remember { mutableStateOf(true) }
-    var showOnboarding by remember { mutableStateOf(!AccountManager.isOnboarded(ctx)) }
+    var showOnboarding by remember { mutableStateOf(!LicenseGuard.isOnboarded(ctx)) }
+    var licensed by remember { mutableStateOf(LicenseGuard.isLicensed(ctx)) }
+    var cloudStatus by remember { mutableStateOf(CloudStatus(checking = true)) }
 
     LaunchedEffect(Unit) {
+        launch { cloudStatus = CloudChecker.fetchRepoStatus() }
         delay(850)
         showSplash = false
     }
+
+    val gateReady = !LicenseGuard.isDebuggerAttached() && cloudStatus.online && licensed
 
     AnimatedContent(
         targetState = when {
             showSplash -> 0
             showOnboarding -> 1
-            else -> 2
+            !gateReady -> 2
+            else -> 3
         },
-        transitionSpec = { fadeIn(tween(360)) togetherWith fadeOut(tween(260)) },
+        transitionSpec = { fadeIn(tween(340)) togetherWith fadeOut(tween(240)) },
         label = "rootStage"
     ) { stage ->
         when (stage) {
             0 -> SplashStage()
             1 -> OnboardingOverlay {
-                AccountManager.setOnboarded(ctx, true)
+                LicenseGuard.setOnboarded(ctx, true)
                 showOnboarding = false
             }
-            else -> MainCockpitApp(onReplayOnboarding = { showOnboarding = true })
+            2 -> SecurityAndNetGateScreen(
+                cloudStatus = cloudStatus,
+                licensed = licensed,
+                onRetryNet = {
+                    scope.launch {
+                        cloudStatus = CloudStatus(checking = true)
+                        cloudStatus = CloudChecker.fetchRepoStatus()
+                    }
+                },
+                onActivated = { licensed = true }
+            )
+            else -> MainCockpitApp(
+                cloudStatus = cloudStatus,
+                onReplayOnboarding = { showOnboarding = true },
+                onRevokeLicense = {
+                    LicenseGuard.revokeLicense(ctx)
+                    licensed = false
+                }
+            )
         }
     }
 }
@@ -171,13 +199,174 @@ private fun SplashStage() {
             Spacer(Modifier.height(18.dp))
             Text("OP12 Governor Pro", fontSize = 24.sp, fontWeight = FontWeight.Black, color = TextBright)
             Spacer(Modifier.height(6.dp))
-            Text("Flagship Native Telemetry · v3.1", fontSize = 12.5.sp, color = CyanNeon)
+            Text("ECDSA Hardware Guard · v3.2", fontSize = 12.5.sp, color = CyanNeon)
         }
     }
 }
 
 @Composable
-private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
+private fun SecurityAndNetGateScreen(
+    cloudStatus: CloudStatus,
+    licensed: Boolean,
+    onRetryNet: () -> Unit,
+    onActivated: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
+    val machineCode = remember { LicenseGuard.getMachineCode(ctx) }
+    var licenseInput by remember { mutableStateOf("") }
+    var errorMsg by remember { mutableStateOf("") }
+    val debugger = LicenseGuard.isDebuggerAttached()
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        AuroraLiquidBackground()
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            GlassCard(glowAccent = if (cloudStatus.online) CyanNeon else RoseNeon) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background((if (cloudStatus.online) CyanNeon else RoseNeon).copy(alpha = 0.2f))
+                            .border(1.dp, (if (cloudStatus.online) CyanNeon else RoseNeon).copy(alpha = 0.55f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            if (debugger || !cloudStatus.online) Icons.Rounded.CloudOff else Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = TextBright
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text("安全准入与机器码授权", fontSize = 17.sp, fontWeight = FontWeight.Black, color = TextBright)
+                        Text("ECDSA-P256 非对称验签 · 强制联网校验", fontSize = 11.sp, color = TextDim)
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                if (debugger) {
+                    Text(
+                        "检测到调试器挂载，已阻断进入以保护核心调频逻辑。",
+                        fontSize = 13.sp,
+                        color = RoseNeon,
+                        fontWeight = FontWeight.Bold
+                    )
+                } else if (cloudStatus.checking) {
+                    Text("正在校验实时网络连通性，请稍候...", fontSize = 13.sp, color = CyanNeon)
+                } else if (!cloudStatus.online) {
+                    Text("未检测到可用网络连接", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = RoseNeon)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "本软件已开启无网络禁止进入保护（${cloudStatus.error}）。请开启 Wi-Fi 或移动数据后重试。",
+                        fontSize = 12.sp,
+                        color = TextSub
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Button(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onRetryNet()
+                        },
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("重新检测网络", fontWeight = FontWeight.Bold)
+                    }
+                } else if (!licensed) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MintNeon, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("网络校验通过 (${cloudStatus.latestCommitSha})", fontSize = 12.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text("本机专属硬件机器码：", fontSize = 11.5.sp, color = TextDim)
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.Black.copy(alpha = 0.45f))
+                            .border(1.dp, CyanNeon.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                clipboard.setText(AnnotatedString(machineCode))
+                                errorMsg = "机器码已复制到剪贴板"
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(machineCode, fontSize = 15.sp, fontWeight = FontWeight.Black, fontFamily = FontFamily.Monospace, color = CyanNeon)
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = TextSub, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = licenseInput,
+                        onValueChange = { licenseInput = it; errorMsg = "" },
+                        label = { Text("粘贴 ECDSA 签名注册码") },
+                        singleLine = false,
+                        maxLines = 3,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TextBright,
+                            unfocusedTextColor = TextBright,
+                            focusedBorderColor = CyanNeon,
+                            unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                            focusedLabelColor = CyanNeon,
+                            unfocusedLabelColor = TextDim,
+                            cursorColor = CyanNeon
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (errorMsg.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            errorMsg,
+                            fontSize = 12.sp,
+                            color = if (errorMsg.contains("复制")) MintNeon else RoseNeon,
+                            textAlign = TextAlign.Start
+                        )
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Button(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            LicenseGuard.activateWithCode(ctx, licenseInput).fold(
+                                onSuccess = { onActivated() },
+                                onFailure = { errorMsg = it.message ?: "验签失败" }
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
+                    ) {
+                        Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("验签解锁进入驾驶舱", fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MainCockpitApp(
+    cloudStatus: CloudStatus,
+    onReplayOnboarding: () -> Unit,
+    onRevokeLicense: () -> Unit
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -191,9 +380,6 @@ private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
     var logText by remember { mutableStateOf("正在初始化长驻 Root 通道...") }
     var confirmAction by remember { mutableStateOf<Pair<String, suspend () -> Unit>?>(null) }
 
-    var user by remember { mutableStateOf(AccountManager.currentUser(ctx)) }
-    var cloudStatus by remember { mutableStateOf(CloudStatus(checking = true)) }
-
     val history = remember { mutableStateMapOf<String, List<Float>>() }
     val hiddenClusters = remember { mutableStateMapOf<String, Boolean>() }
 
@@ -204,12 +390,7 @@ private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
         }
     }
 
-    fun recordTune() {
-        AccountManager.incrementTuneCount(ctx)?.let { user = it }
-    }
-
     LaunchedEffect(Unit) {
-        launch { cloudStatus = CloudChecker.fetchRepoStatus() }
         snapshot = RootEngine.discoverTopology()
         logText = RootEngine.getLogsText()
         while (true) {
@@ -230,10 +411,7 @@ private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
         AuroraLiquidBackground()
 
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-            TopBrandBar(snapshot, user) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                selectedTab = 4
-            }
+            TopBrandBar(snapshot)
 
             AnimatedContent(
                 targetState = selectedTab,
@@ -270,13 +448,11 @@ private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
                             if (mode == "lock_max") {
                                 confirmAction = "确认开启全核锁满？所有 CPU 簇将锁定最高频，功耗和发热将显著上升。" to {
                                     toast(RootEngine.applyPreset(mode))
-                                    recordTune()
                                     snapshot = RootEngine.pollTelemetry()
                                 }
                             } else {
                                 scope.launch {
                                     toast(RootEngine.applyPreset(mode))
-                                    recordTune()
                                     snapshot = RootEngine.pollTelemetry()
                                 }
                             }
@@ -284,14 +460,12 @@ private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
                         onApplyCluster = { policy, minF, maxF, gov ->
                             scope.launch {
                                 toast(RootEngine.applyCpuCluster(policy, minF, maxF, gov))
-                                recordTune()
                                 snapshot = RootEngine.pollTelemetry()
                             }
                         },
                         onApplyGpu = { minHz, maxHz, gov ->
                             scope.launch {
                                 toast(RootEngine.applyGpu(minHz, maxHz, gov))
-                                recordTune()
                                 snapshot = RootEngine.pollTelemetry()
                             }
                         }
@@ -301,27 +475,26 @@ private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
                         onSetRateLimit = { us ->
                             scope.launch {
                                 toast(RootEngine.setRateLimitUs(us))
-                                recordTune()
                                 snapshot = RootEngine.pollTelemetry()
                             }
                         },
                         onSetUclamp = { pct ->
                             scope.launch {
                                 toast(RootEngine.setUclampMin(pct))
-                                recordTune()
                                 snapshot = RootEngine.pollTelemetry()
                             }
                         },
                         onSetIo = { kb ->
                             scope.launch {
                                 toast(RootEngine.setIoReadAhead(kb))
-                                recordTune()
                                 snapshot = RootEngine.pollTelemetry()
                             }
                         }
                     )
                     3 -> GuardScreen(
                         snapshot = snapshot,
+                        machineCode = LicenseGuard.getMachineCode(ctx),
+                        cloudStatus = cloudStatus,
                         logText = logText,
                         onRefreshLogs = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -353,7 +526,7 @@ private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
                         },
                         onCopyDiag = {
                             val report = buildString {
-                                appendLine("=== OP12 GOVERNOR PRO v3.1 DIAG ===")
+                                appendLine("=== OP12 GOVERNOR PRO v3.2 DIAG ===")
                                 appendLine("Model: ${snapshot.model} | Android ${snapshot.androidVer} | SELinux: ${snapshot.selinux}")
                                 appendLine("Load: ${snapshot.load1m} | Mem: ${snapshot.memPct}%")
                                 appendLine("Temps: CPU=${snapshot.cpuTempC}C GPU=${snapshot.gpuTempC}C Batt=${snapshot.battTempC}C")
@@ -367,42 +540,9 @@ private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
                             }
                             clipboard.setText(AnnotatedString(report))
                             toast("完整诊断报告已复制到剪贴板")
-                        }
-                    )
-                    4 -> AccountScreen(
-                        user = user,
-                        snapshot = snapshot,
-                        cloudStatus = cloudStatus,
-                        onLogin = { u, p ->
-                            AccountManager.login(ctx, u, p).fold(
-                                onSuccess = {
-                                    user = it
-                                    toast("欢迎回来，${it.nickname}")
-                                },
-                                onFailure = { toast(it.message ?: "登录失败") }
-                            )
                         },
-                        onRegister = { u, p, nick ->
-                            AccountManager.register(ctx, u, p, nick).fold(
-                                onSuccess = {
-                                    user = it
-                                    toast("注册成功，已自动登录")
-                                },
-                                onFailure = { toast(it.message ?: "注册失败") }
-                            )
-                        },
-                        onLogout = {
-                            AccountManager.logout(ctx)
-                            user = null
-                            toast("已退出登录")
-                        },
-                        onRefreshCloud = {
-                            scope.launch {
-                                cloudStatus = cloudStatus.copy(checking = true)
-                                cloudStatus = CloudChecker.fetchRepoStatus()
-                            }
-                        },
-                        onReplayOnboarding = onReplayOnboarding
+                        onReplayOnboarding = onReplayOnboarding,
+                        onRevokeLicense = onRevokeLicense
                     )
                 }
             }
@@ -426,7 +566,7 @@ private fun MainCockpitApp(onReplayOnboarding: () -> Unit) {
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
         )
 
         confirmAction?.let { (desc, action) ->
@@ -880,16 +1020,49 @@ private fun KernelScreen(
 @Composable
 private fun GuardScreen(
     snapshot: TelemetrySnapshot,
+    machineCode: String,
+    cloudStatus: CloudStatus,
     logText: String,
     onRefreshLogs: () -> Unit,
     onToggleSafeMode: () -> Unit,
     onRestoreStock: () -> Unit,
-    onCopyDiag: () -> Unit
+    onCopyDiag: () -> Unit,
+    onReplayOnboarding: () -> Unit,
+    onRevokeLicense: () -> Unit
 ) {
     LazyColumn(
         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item {
+            GlassCard(glowAccent = MintNeon.copy(alpha = 0.4f)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MintNeon, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("ECDSA 一机一码授权状态", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                    }
+                    Text("已激活", fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("机器码: $machineCode", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = CyanNeon)
+                Text("云端版本校验: ${cloudStatus.latestCommitSha} (${cloudStatus.latestTime})", fontSize = 11.sp, color = TextDim)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onReplayOnboarding,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.12f), contentColor = TextBright)
+                    ) { Text("重看引导", fontSize = 12.sp) }
+                    Button(
+                        onClick = onRevokeLicense,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = RoseNeon.copy(alpha = 0.22f), contentColor = Color(0xFFFECACA))
+                    ) { Text("锁定授权", fontSize = 12.sp) }
+                }
+            }
+        }
+
         item {
             GlassCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -949,199 +1122,6 @@ private fun GuardScreen(
                         .padding(10.dp)
                 ) {
                     Text(logText, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = TextSub)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AccountScreen(
-    user: UserProfile?,
-    snapshot: TelemetrySnapshot,
-    cloudStatus: CloudStatus,
-    onLogin: (String, String) -> Unit,
-    onRegister: (String, String, String) -> Unit,
-    onLogout: () -> Unit,
-    onRefreshCloud: () -> Unit,
-    onReplayOnboarding: () -> Unit
-) {
-    var isRegisterMode by remember { mutableStateOf(true) }
-    var username by remember { mutableStateOf("") }
-    var nickname by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedTextColor = TextBright,
-        unfocusedTextColor = TextBright,
-        focusedBorderColor = CyanNeon,
-        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
-        focusedLabelColor = CyanNeon,
-        unfocusedLabelColor = TextDim,
-        cursorColor = CyanNeon
-    )
-
-    LazyColumn(
-        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 96.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            GlassCard(glowAccent = CyanNeon.copy(alpha = 0.4f)) {
-                if (user == null) {
-                    Text(
-                        if (isRegisterMode) "注册极客档案" else "登录极客档案",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Black,
-                        color = TextBright
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text("本地 SHA-256 加盐加密存储 · 永久记录调校次数与设备配置", fontSize = 11.sp, color = TextDim)
-                    Spacer(Modifier.height(12.dp))
-
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("账号（至少 3 位字符）") },
-                        singleLine = true,
-                        colors = fieldColors,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (isRegisterMode) {
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = nickname,
-                            onValueChange = { nickname = it },
-                            label = { Text("展示昵称（可选）") },
-                            singleLine = true,
-                            colors = fieldColors,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("密码（至少 6 位）") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        colors = fieldColors,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Button(
-                        onClick = {
-                            if (isRegisterMode) onRegister(username, password, nickname)
-                            else onLogin(username, password)
-                        },
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
-                    ) {
-                        Text(if (isRegisterMode) "立即注册并登录" else "立即登录", fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    TextButton(
-                        onClick = { isRegisterMode = !isRegisterMode },
-                        modifier = Modifier.align(Alignment.CenterHorizontally),
-                        colors = ButtonDefaults.textButtonColors(contentColor = CyanNeon)
-                    ) {
-                        Text(if (isRegisterMode) "已有账号？点此登录" else "没有账号？点此注册")
-                    }
-                } else {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(CircleShape)
-                                    .background(Brush.linearGradient(listOf(CyanNeon, VioletNeon))),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(user.nickname.take(1).uppercase(), fontSize = 20.sp, fontWeight = FontWeight.Black, color = Color.Black)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column {
-                                Text(user.nickname, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold, color = TextBright)
-                                Text("@${user.username} · 绑定设备 ${snapshot.model}", fontSize = 11.5.sp, color = TextDim)
-                            }
-                        }
-                        TextButton(
-                            onClick = onLogout,
-                            colors = ButtonDefaults.textButtonColors(contentColor = RoseNeon)
-                        ) {
-                            Icon(Icons.Rounded.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("退出", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color.White.copy(alpha = 0.06f))
-                                .padding(10.dp)
-                        ) {
-                            Text("累计调校次数", fontSize = 10.5.sp, color = TextDim)
-                            Text("${user.tuneCount} 次", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = CyanNeon)
-                        }
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color.White.copy(alpha = 0.06f))
-                                .padding(10.dp)
-                        ) {
-                            Text("当前架构", fontSize = 10.5.sp, color = TextDim)
-                            Text("SM8650", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = MintNeon)
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            GlassCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MintNeon, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("GitHub 真实联网版本检测", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                    }
-                    TextButton(
-                        onClick = onRefreshCloud,
-                        colors = ButtonDefaults.textButtonColors(contentColor = CyanNeon)
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("刷新", fontSize = 12.sp)
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                when {
-                    cloudStatus.checking -> Text("正在连接 api.github.com 检测仓库最新提交...", fontSize = 12.sp, color = TextSub)
-                    cloudStatus.online -> {
-                        Text("联网状态: 在线直连 GitHub 仓库", fontSize = 12.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(4.dp))
-                        Text("最新提交: ${cloudStatus.latestCommitSha} (${cloudStatus.latestTime})", fontSize = 12.sp, color = TextBright)
-                        Text(cloudStatus.latestCommitMsg, fontSize = 11.5.sp, color = TextDim, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                    else -> Text("联网检测失败: ${cloudStatus.error}", fontSize = 12.sp, color = RoseNeon)
-                }
-            }
-        }
-
-        item {
-            GlassCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column {
-                        Text("新手引导与视觉演示", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                        Text("重新体验 3 步开屏引导动画", fontSize = 11.sp, color = TextDim)
-                    }
-                    Button(
-                        onClick = onReplayOnboarding,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.12f), contentColor = TextBright)
-                    ) { Text("重看引导", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
                 }
             }
         }
