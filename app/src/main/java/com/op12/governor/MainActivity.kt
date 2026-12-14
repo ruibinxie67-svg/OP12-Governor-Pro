@@ -1,6 +1,7 @@
 package com.op12.governor
 
 import android.graphics.Color as AndroidColor
+import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -8,6 +9,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -51,6 +54,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -75,6 +79,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -86,6 +91,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -212,6 +218,7 @@ private fun SecurityAndNetGateScreen(
     onActivated: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val activity = ctx as? Activity
     val clipboard = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
     val machineCode = remember { LicenseGuard.getMachineCode(ctx) }
@@ -219,8 +226,74 @@ private fun SecurityAndNetGateScreen(
     var errorMsg by remember { mutableStateOf("") }
     val debugger = LicenseGuard.isDebuggerAttached()
 
+    var secondsLeft by remember { mutableIntStateOf(10) }
+    val pulseScale = remember { Animatable(0.3f) }
+    val pulseAlpha = remember { Animatable(0f) }
+
+    val countdownActive = !debugger && cloudStatus.online && !licensed
+
+    LaunchedEffect(countdownActive) {
+        if (countdownActive) {
+            secondsLeft = 10
+            while (secondsLeft > 0) {
+                delay(1000L)
+                secondsLeft -= 1
+                if (secondsLeft in 1..3) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                }
+            }
+            delay(280L)
+            activity?.finishAffinity()
+        }
+    }
+
+    LaunchedEffect(secondsLeft, countdownActive) {
+        if (countdownActive && secondsLeft in 1..3) {
+            pulseScale.snapTo(0.28f)
+            pulseAlpha.snapTo(0.92f)
+            launch {
+                pulseScale.animateTo(2.75f, animationSpec = tween(880, easing = FastOutSlowInEasing))
+            }
+            launch {
+                pulseAlpha.animateTo(0.04f, animationSpec = tween(880, easing = FastOutSlowInEasing))
+            }
+        }
+    }
+
+    val barProgress by animateFloatAsState(
+        targetValue = (secondsLeft / 10f).coerceIn(0f, 1f),
+        animationSpec = tween(900, easing = FastOutSlowInEasing),
+        label = "cdBar"
+    )
+    val cdColor = when {
+        secondsLeft <= 3 -> RoseNeon
+        secondsLeft <= 6 -> AmberNeon
+        else -> CyanNeon
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         AuroraLiquidBackground()
+
+        // Fullscreen 3-2-1 Shockwave Expanding Countdown Overlay
+        if (countdownActive && secondsLeft in 1..3) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(RoseNeon.copy(alpha = pulseAlpha.value * 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "$secondsLeft",
+                    fontSize = 180.sp,
+                    fontWeight = FontWeight.Black,
+                    color = RoseNeon,
+                    modifier = Modifier
+                        .scale(pulseScale.value)
+                        .alpha(pulseAlpha.value)
+                )
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -230,30 +303,57 @@ private fun SecurityAndNetGateScreen(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            GlassCard(glowAccent = if (cloudStatus.online) CyanNeon else RoseNeon) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background((if (cloudStatus.online) CyanNeon else RoseNeon).copy(alpha = 0.2f))
-                            .border(1.dp, (if (cloudStatus.online) CyanNeon else RoseNeon).copy(alpha = 0.55f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            if (debugger || !cloudStatus.online) Icons.Rounded.CloudOff else Icons.Rounded.Lock,
-                            contentDescription = null,
-                            tint = TextBright
-                        )
+            GlassCard(glowAccent = if (countdownActive) cdColor else if (cloudStatus.online) CyanNeon else RoseNeon) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background((if (countdownActive) cdColor else if (cloudStatus.online) CyanNeon else RoseNeon).copy(alpha = 0.2f))
+                                .border(1.dp, (if (countdownActive) cdColor else if (cloudStatus.online) CyanNeon else RoseNeon).copy(alpha = 0.55f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                if (debugger || !cloudStatus.online) Icons.Rounded.CloudOff else Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = TextBright
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text("安全准入与卡密授权", fontSize = 16.5.sp, fontWeight = FontWeight.Black, color = TextBright)
+                            Text("ECDSA-P256 验签 · 强制联网校验", fontSize = 11.sp, color = TextDim)
+                        }
                     }
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("安全准入与机器码授权", fontSize = 17.sp, fontWeight = FontWeight.Black, color = TextBright)
-                        Text("ECDSA-P256 非对称验签 · 强制联网校验", fontSize = 11.sp, color = TextDim)
+                    if (countdownActive) {
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(cdColor.copy(alpha = 0.20f))
+                                .border(1.dp, cdColor.copy(alpha = 0.65f), CircleShape)
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text("${secondsLeft}s 自动关闭", fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, color = cdColor)
+                        }
                     }
                 }
 
-                Spacer(Modifier.height(16.dp))
+                if (countdownActive) {
+                    Spacer(Modifier.height(10.dp))
+                    LinearProgressIndicator(
+                        progress = { barProgress },
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                        color = cdColor,
+                        trackColor = Color.White.copy(alpha = 0.12f)
+                    )
+                }
+
+                Spacer(Modifier.height(14.dp))
 
                 if (debugger) {
                     Text(
@@ -289,44 +389,45 @@ private fun SecurityAndNetGateScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MintNeon, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("网络校验通过 (${cloudStatus.latestCommitSha})", fontSize = 12.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
+                        Text("网络校验通过 · 请在 10 秒内输入注册码", fontSize = 12.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Text("本机专属硬件机器码：", fontSize = 11.5.sp, color = TextDim)
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .background(Color.Black.copy(alpha = 0.45f))
-                            .border(1.dp, CyanNeon.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                            .border(1.dp, CyanNeon.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
                             .clickable {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 clipboard.setText(AnnotatedString(machineCode))
-                                errorMsg = "机器码已复制到剪贴板"
+                                errorMsg = "本机机器码已复制"
                             }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(machineCode, fontSize = 15.sp, fontWeight = FontWeight.Black, fontFamily = FontFamily.Monospace, color = CyanNeon)
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = TextSub, modifier = Modifier.size(18.dp))
+                        Column {
+                            Text("本机机器码（通用卡密可不填此项）", fontSize = 10.sp, color = TextDim)
+                            Text(machineCode, fontSize = 13.5.sp, fontWeight = FontWeight.Black, fontFamily = FontFamily.Monospace, color = CyanNeon)
+                        }
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = TextSub, modifier = Modifier.size(17.dp))
                     }
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = licenseInput,
                         onValueChange = { licenseInput = it; errorMsg = "" },
-                        label = { Text("粘贴 ECDSA 签名注册码") },
+                        label = { Text("粘贴 V1 卡密或签名注册码") },
                         singleLine = false,
                         maxLines = 3,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = TextBright,
                             unfocusedTextColor = TextBright,
-                            focusedBorderColor = CyanNeon,
+                            focusedBorderColor = cdColor,
                             unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
-                            focusedLabelColor = CyanNeon,
+                            focusedLabelColor = cdColor,
                             unfocusedLabelColor = TextDim,
-                            cursorColor = CyanNeon
+                            cursorColor = cdColor
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -339,7 +440,7 @@ private fun SecurityAndNetGateScreen(
                             textAlign = TextAlign.Start
                         )
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(12.dp))
                     Button(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -349,7 +450,7 @@ private fun SecurityAndNetGateScreen(
                             )
                         },
                         modifier = Modifier.fillMaxWidth().height(48.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
+                        colors = ButtonDefaults.buttonColors(containerColor = cdColor, contentColor = Color.Black)
                     ) {
                         Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
