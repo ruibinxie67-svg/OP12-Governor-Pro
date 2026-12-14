@@ -55,18 +55,14 @@ object LicenseGuard {
 
     fun isLicensed(ctx: Context): Boolean {
         val saved = prefs(ctx).getString(KEY_SIG, null) ?: return false
-        return verifySignature(getMachineCode(ctx), saved)
+        return verifyToken(ctx, saved).isSuccess
     }
 
     fun activateWithCode(ctx: Context, licenseInput: String): Result<Unit> {
         val clean = licenseInput.trim().replace("\n", "").replace(" ", "")
-        if (clean.length < 20) return Result.failure(IllegalArgumentException("授权码格式无效"))
-        val machineCode = getMachineCode(ctx)
-        return if (verifySignature(machineCode, clean)) {
+        if (clean.length < 20) return Result.failure(IllegalArgumentException("注册码格式无效"))
+        return verifyToken(ctx, clean).onSuccess {
             prefs(ctx).edit().putString(KEY_SIG, clean).apply()
-            Result.success(Unit)
-        } else {
-            Result.failure(IllegalArgumentException("ECDSA 公钥验签失败，机器码不匹配"))
         }
     }
 
@@ -74,20 +70,50 @@ object LicenseGuard {
         prefs(ctx).edit().remove(KEY_SIG).apply()
     }
 
-    private fun verifySignature(machineCode: String, sigB64: String): Boolean {
+    private fun verifyToken(ctx: Context, token: String): Result<Unit> {
+        if (token.startsWith("V1.")) {
+            val parts = token.split(".")
+            if (parts.size != 3) return Result.failure(IllegalArgumentException("卡密格式错误"))
+            val payloadBytes = runCatching { Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP) }.getOrNull()
+                ?: return Result.failure(IllegalArgumentException("卡密载荷损坏"))
+            val payloadStr = String(payloadBytes, Charsets.UTF_8)
+            val fields = payloadStr.split("|")
+            if (fields.size < 3 || fields[0] != "OP12") {
+                return Result.failure(IllegalArgumentException("卡密标识无效"))
+            }
+            val expSec = fields[2].toLongOrNull() ?: -1L
+            if (expSec < 0L) return Result.failure(IllegalArgumentException("有效期格式错误"))
+            if (expSec > 0L && (System.currentTimeMillis() / 1000L) > expSec) {
+                return Result.failure(IllegalArgumentException("该注册码已过期"))
+            }
+            return if (verifyRawOrDer(payloadBytes, parts[2], urlSafe = true)) {
+                Result.success(Unit)
+            } else {
+                Result.failure(IllegalArgumentException("ECDSA 验签失败，注册码无效"))
+            }
+        }
+
+        return if (verifyRawOrDer(getMachineCode(ctx).toByteArray(Charsets.UTF_8), token, urlSafe = false)) {
+            Result.success(Unit)
+        } else {
+            Result.failure(IllegalArgumentException("ECDSA 公钥验签失败，注册码无效"))
+        }
+    }
+
+    private fun verifyRawOrDer(data: ByteArray, sigB64: String, urlSafe: Boolean): Boolean {
         return runCatching {
             val pubBytes = Base64.decode(PUB_KEY_B64, Base64.DEFAULT)
             val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(pubBytes))
-            val rawSig = Base64.decode(sigB64, Base64.DEFAULT)
+            val flags = if (urlSafe) (Base64.URL_SAFE or Base64.NO_WRAP) else Base64.DEFAULT
+            val rawSig = Base64.decode(sigB64, flags)
             val derSig = if (rawSig.size == 64) rawP1363ToDer(rawSig) else rawSig
             val verifier = Signature.getInstance("SHA256withECDSA")
             verifier.initVerify(pubKey)
-            verifier.update(machineCode.toByteArray(Charsets.UTF_8))
+            verifier.update(data)
             verifier.verify(derSig)
         }.getOrElse { false }
     }
 
-    // Converts WebCrypto 64-byte raw (r || s) ECDSA signature into ASN.1 DER for Java Signature
     private fun rawP1363ToDer(raw: ByteArray): ByteArray {
         val r = toAsn1Int(raw.copyOfRange(0, 32))
         val s = toAsn1Int(raw.copyOfRange(32, 64))
