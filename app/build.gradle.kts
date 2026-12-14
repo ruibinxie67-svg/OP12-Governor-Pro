@@ -12,8 +12,8 @@ android {
         applicationId = "com.op12.governor"
         minSdk = 31
         targetSdk = 35
-        versionCode = 300
-        versionName = "3.0.0"
+        versionCode = 320
+        versionName = "3.2.0"
     }
 
     signingConfigs {
@@ -30,7 +30,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             signingConfig = signingConfigs.getByName("release")
         }
     }
