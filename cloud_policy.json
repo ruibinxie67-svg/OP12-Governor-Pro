@@ -14,8 +14,10 @@
     "6D070058",
     "4F07574C"
   ],
-  "updatedAt": 1797357056,
+  "updatedAt": 1797357143,
   "telemetryUrl": "https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev\/",
   "updateEnabled": true,
-  "expOverrides": {}
+  "expOverrides": {
+    "OP12-73BE-978B-B325-B7": 1797537142
+  }
 }
