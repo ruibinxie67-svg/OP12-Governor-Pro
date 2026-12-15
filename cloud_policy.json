@@ -1,7 +1,7 @@
 {
   "minVersionCode": 400,
-  "latestVersionCode": 400,
-  "latestVersionName": "4.0.0",
+  "latestVersionCode": 401,
+  "latestVersionName": "4.0.1",
   "updateUrl": "https:\/\/github.com\/ruibinxie67-svg\/OP12-Governor-Pro\/releases\/latest\/download\/OP12-Governor-Pro.apk",
   "changelog": "v4.0.0 旗舰安全版：公网时间防改时校验、云端拉黑吊销、强制覆盖更新、实时卡密倒计时与 Top 进程监控。",
   "announcement": "",
@@ -9,7 +9,7 @@
   "maintenanceMsg": "",
   "revokedMachines": [],
   "revokedNonces": [],
-  "updatedAt": 1797352798,
+  "updatedAt": 1797352901,
   "telemetryUrl": "https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev\/",
-  "updateEnabled": false
+  "updateEnabled": true
 }
