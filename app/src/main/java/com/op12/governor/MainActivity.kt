@@ -152,6 +152,7 @@ fun OP12GovernorRoot() {
 
     val gateReady = threatMsg == null &&
         cloudStatus.online &&
+        !cloudStatus.policy.maintenanceMode &&
         !cloudStatus.forceUpdateRequired() &&
         licenseInfo.valid &&
         !licenseInfo.isExpiredAt(cloudStatus.currentNetTimeSec())
@@ -275,8 +276,12 @@ private fun SecurityAndNetGateScreen(
         )
     }
 
+    val inMaintenance = cloudStatus.online && cloudStatus.policy.maintenanceMode
     val needUpdate = cloudStatus.forceUpdateRequired()
-    val countdownActive = threatMsg == null && cloudStatus.online && !needUpdate && !licenseInfo.valid
+    val countdownActive = threatMsg == null && cloudStatus.online && !inMaintenance && !needUpdate && !licenseInfo.valid
+    var otaDownloading by remember { mutableStateOf(false) }
+    var otaProgress by remember { mutableIntStateOf(0) }
+    val otaScope = rememberCoroutineScope()
 
     var secondsLeft by remember { mutableIntStateOf(10) }
     val pulseScale = remember { Animatable(0.3f) }
@@ -438,27 +443,89 @@ private fun SecurityAndNetGateScreen(
                             Text("重新联网授时", fontWeight = FontWeight.Bold)
                         }
                     }
-                    needUpdate -> {
-                        Text("发现强制更新版本 v${cloudStatus.policy.latestVersionName}", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = AmberNeon)
+                    inMaintenance -> {
+                        Text("系统正在云端维护中", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = AmberNeon)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            cloudStatus.policy.changelog.ifEmpty { "当前版本（${BuildConfig.VERSION_NAME}）已停用，请覆盖安装最新版本后继续使用。" },
+                            cloudStatus.policy.maintenanceMsg.ifEmpty { "管理员已临时开启维护模式，请稍后点击下方按钮重新检测。" },
                             fontSize = 12.sp,
                             color = TextSub
                         )
                         Spacer(Modifier.height(14.dp))
                         Button(
                             onClick = {
-                                runCatching {
-                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cloudStatus.policy.updateUrl)))
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onRetryNet()
+                            },
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("重新检测维护状态", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    needUpdate -> {
+                        Text("发现强制更新版本 v${cloudStatus.policy.latestVersionName}", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = AmberNeon)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            cloudStatus.policy.changelog.ifEmpty { "当前版本（${BuildConfig.VERSION_NAME}）已停用，请下载安装最新版本后继续使用。" },
+                            fontSize = 12.sp,
+                            color = TextSub
+                        )
+                        if (otaDownloading) {
+                            Spacer(Modifier.height(10.dp))
+                            LinearProgressIndicator(
+                                progress = { if (otaProgress >= 0) (otaProgress / 100f).coerceIn(0f, 1f) else 0.5f },
+                                modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                                color = AmberNeon,
+                                trackColor = Color.White.copy(alpha = 0.14f)
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                if (otaProgress >= 0) "正在应用内下载安装包 $otaProgress%..." else "正在下载安装包...",
+                                fontSize = 11.5.sp,
+                                color = AmberNeon
+                            )
+                        }
+                        if (errorMsg.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(errorMsg, fontSize = 11.5.sp, color = RoseNeon)
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = {
+                                if (!otaDownloading) {
+                                    otaDownloading = true
+                                    otaProgress = 0
+                                    errorMsg = ""
+                                    otaScope.launch {
+                                        val res = ApkUpdater.downloadAndInstall(ctx, cloudStatus.policy.updateUrl) { p ->
+                                            otaProgress = p
+                                        }
+                                        otaDownloading = false
+                                        res.onFailure { e -> errorMsg = e.message ?: "下载失败，请尝试浏览器下载" }
+                                    }
                                 }
                             },
+                            enabled = !otaDownloading,
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = AmberNeon, contentColor = Color.Black)
                         ) {
                             Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("立即前往下载覆盖更新", fontWeight = FontWeight.ExtraBold)
+                            Text(if (otaDownloading) "正在下载..." else "应用内一键下载安装", fontWeight = FontWeight.ExtraBold)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cloudStatus.policy.updateUrl)))
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("改用浏览器下载", fontSize = 12.sp, color = TextSub)
                         }
                     }
                     else -> {
@@ -476,15 +543,15 @@ private fun SecurityAndNetGateScreen(
                                 .border(1.dp, CyanNeon.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    clipboard.setText(AnnotatedString(machineCode))
-                                    errorMsg = "本机机器码已复制"
+                                    clipboard.setText(AnnotatedString(LicenseGuard.buildDeviceApplyCode(ctx)))
+                                    errorMsg = "已复制设备特征与机器码 (DEV1)"
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("本机多维硬件机器码（通用卡密可不填）", fontSize = 10.sp, color = TextDim)
+                                Text("点击复制设备申请串与机器码（发给管理员建档）", fontSize = 10.sp, color = TextDim)
                                 Text(machineCode, fontSize = 12.5.sp, fontWeight = FontWeight.Black, fontFamily = FontFamily.Monospace, color = CyanNeon)
                             }
                             Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = TextSub, modifier = Modifier.size(17.dp))
@@ -628,6 +695,8 @@ private fun MainCockpitApp(
                     Text("公告：${cloudStatus.policy.announcement}", fontSize = 11.sp, color = AmberNeon, fontWeight = FontWeight.SemiBold)
                 }
             } else if (cloudStatus.optionalUpdateAvailable()) {
+                var optDownloading by remember { mutableStateOf(false) }
+                var optPct by remember { mutableIntStateOf(0) }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -636,14 +705,28 @@ private fun MainCockpitApp(
                         .background(CyanNeon.copy(alpha = 0.16f))
                         .border(1.dp, CyanNeon.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                         .clickable {
-                            runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cloudStatus.policy.updateUrl))) }
+                            if (!optDownloading) {
+                                optDownloading = true
+                                optPct = 0
+                                scope.launch {
+                                    val res = ApkUpdater.downloadAndInstall(ctx, cloudStatus.policy.updateUrl) { p -> optPct = p }
+                                    optDownloading = false
+                                    res.onFailure { e -> toast(e.message ?: "下载失败") }
+                                }
+                            }
                         }
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("发现新版 v${cloudStatus.policy.latestVersionName} 可选更新", fontSize = 11.sp, color = CyanNeon, fontWeight = FontWeight.Bold)
-                    Text("点击下载", fontSize = 11.sp, color = TextBright, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (optDownloading) "正在下载 v${cloudStatus.policy.latestVersionName} ($optPct%)"
+                        else "发现新版 v${cloudStatus.policy.latestVersionName} 可选更新",
+                        fontSize = 11.sp,
+                        color = CyanNeon,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(if (optDownloading) "下载中" else "一键安装", fontSize = 11.sp, color = TextBright, fontWeight = FontWeight.Bold)
                 }
             }
 
@@ -1148,7 +1231,7 @@ private fun TuningScreen(
                 GlassCard(glowAccent = if (dirty) AmberNeon else null) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column {
-                            Text("Adreno 750 三通道调控", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                            Text("${snapshot.gpuModel.ifEmpty { "GPU" }} 三通道调控", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
                             Text("${g.minHz / 1_000_000L}-${g.maxHz / 1_000_000L} MHz · ${g.gov.ifEmpty { "default" }}", fontSize = 11.sp, color = TextDim)
                         }
                         Text("${g.curHz / 1_000_000L} MHz", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = AmberNeon)
