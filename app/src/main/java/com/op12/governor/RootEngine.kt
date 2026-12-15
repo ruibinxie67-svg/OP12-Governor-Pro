@@ -1,5 +1,6 @@
 package com.op12.governor
 
+import android.os.Build
 import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -40,8 +41,11 @@ data class GpuInfo(
 
 data class TelemetrySnapshot(
     val rootGranted: Boolean = false,
-    val model: String = "OnePlus 12",
-    val androidVer: String = "17",
+    val model: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+    val androidVer: String = Build.VERSION.RELEASE,
+    val socModel: String = "",
+    val gpuModel: String = "GPU",
+    val topologyLabel: String = "",
     val selinux: String = "Enforcing",
     val kernelVer: String = "",
     val uptimeStr: String = "--",
@@ -91,8 +95,11 @@ object RootEngine {
     private var cachedGpuFreqs: List<Long> = emptyList()
     private var cachedGpuGovs: List<String> = emptyList()
     private var cachedGpuSupported: Boolean = false
-    private var cachedModel: String = "OnePlus 12"
-    private var cachedAndroid: String = "17"
+    private var cachedModel: String = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+    private var cachedAndroid: String = Build.VERSION.RELEASE
+    private var cachedSocModel: String = ""
+    private var cachedGpuModel: String = "GPU"
+    private var cachedTopologyLabel: String = ""
     private var cachedSelinux: String = "-"
     private var cachedKernelVer: String = ""
     private var cachedDaemons: List<String> = emptyList()
@@ -157,14 +164,19 @@ object RootEngine {
             "getenforce 2>/dev/null || echo unknown",
             "ps -A -o NAME 2>/dev/null | grep -E 'horae|oplus_perf|thermal' | sort -u | tr '\\n' ','",
             "cat /sys/class/oplus_chg/battery/battery_soh 2>/dev/null || echo ''",
-            "uname -r 2>/dev/null || echo ''"
+            "uname -r 2>/dev/null || echo ''",
+            "getprop ro.soc.model 2>/dev/null || getprop ro.board.platform 2>/dev/null || echo ''",
+            "cat /sys/class/kgsl/kgsl-3d0/gpu_model 2>/dev/null || echo ''"
         )
-        cachedModel = metaOut.getOrNull(0)?.trim().takeUnless { it.isNullOrEmpty() } ?: "OnePlus 12"
-        cachedAndroid = metaOut.getOrNull(1)?.trim().takeUnless { it.isNullOrEmpty() } ?: "17"
+        val rawModel = metaOut.getOrNull(0)?.trim().takeUnless { it.isNullOrEmpty() } ?: Build.MODEL
+        cachedModel = if (rawModel.contains(Build.MANUFACTURER, ignoreCase = true)) rawModel else "${Build.MANUFACTURER} $rawModel".trim()
+        cachedAndroid = metaOut.getOrNull(1)?.trim().takeUnless { it.isNullOrEmpty() } ?: Build.VERSION.RELEASE
         cachedSelinux = metaOut.getOrNull(2)?.trim().takeUnless { it.isNullOrEmpty() } ?: "-"
         cachedDaemons = metaOut.getOrNull(3)?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
         cachedBattSoh = metaOut.getOrNull(4)?.trim() ?: ""
         cachedKernelVer = metaOut.getOrNull(5)?.trim()?.substringBefore("-") ?: ""
+        cachedSocModel = metaOut.getOrNull(6)?.trim().takeUnless { it.isNullOrEmpty() } ?: Build.HARDWARE
+        cachedGpuModel = metaOut.getOrNull(7)?.trim().takeUnless { it.isNullOrEmpty() } ?: "GPU"
 
         val tzOut = runCmd(
             "for z in /sys/class/thermal/thermal_zone*; do " +
@@ -210,7 +222,12 @@ object RootEngine {
                 clusters.add(
                     CpuClusterInfo(
                         name = pname,
-                        label = CLUSTER_NAMES.getOrElse(idx) { pname.uppercase() },
+                        label = when {
+                            polOut.size == 1 -> "全核集群"
+                            idx == 0 -> "能效小核"
+                            idx == polOut.lastIndex -> "超大核 Prime"
+                            else -> "性能中核 ${'A' + (idx - 1)}"
+                        },
                         cpus = cpus,
                         availFreqsKhz = freqs,
                         availGovs = govs,
@@ -221,6 +238,9 @@ object RootEngine {
             }
         }
         cachedClusters = clusters
+        cachedTopologyLabel = if (clusters.isNotEmpty()) {
+            clusters.map { it.cpus.size }.reversed().joinToString("+") + " 物理架构"
+        } else ""
 
         val gpuOut = runCmd(
             "if [ -d /sys/class/kgsl/kgsl-3d0/devfreq ]; then " +
@@ -381,19 +401,12 @@ object RootEngine {
                     )
                 }
                 raw.startsWith("cpu") -> {
-                    val cols = raw.trim().split(Regex("\\s+"))
-                    if (cols.size >= 8) {
-                        val cname = cols[0]
-                        val u = cols[1].toLongOrNull() ?: 0L
-                        val n = cols[2].toLongOrNull() ?: 0L
-                        val s = cols[3].toLongOrNull() ?: 0L
-                        val idl = cols[4].toLongOrNull() ?: 0L
-                        val iow = cols[5].toLongOrNull() ?: 0L
-                        val irq = cols[6].toLongOrNull() ?: 0L
-                        val sirq = cols[7].toLongOrNull() ?: 0L
-                        val steal = cols.getOrNull(8)?.toLongOrNull() ?: 0L
-                        val tot = u + n + s + idl + iow + irq + sirq + steal
-                        val idle = idl + iow
+                    val parts = raw.trim().split(Regex("\\s+"))
+                    if (parts.size >= 5) {
+                        val cname = parts[0]
+                        val nums = parts.drop(1).mapNotNull { it.toLongOrNull() }
+                        val idle = nums.getOrElse(3) { 0L } + nums.getOrElse(4) { 0L }
+                        val tot = nums.sum()
                         val prev = prevCpuStat[cname]
                         val pct = if (prev != null && tot > prev.first) {
                             val dt = tot - prev.first
@@ -417,6 +430,9 @@ object RootEngine {
             rootGranted = true,
             model = cachedModel,
             androidVer = cachedAndroid,
+            socModel = cachedSocModel,
+            gpuModel = cachedGpuModel,
+            topologyLabel = cachedTopologyLabel,
             selinux = cachedSelinux,
             kernelVer = cachedKernelVer,
             uptimeStr = uptimeStr,
