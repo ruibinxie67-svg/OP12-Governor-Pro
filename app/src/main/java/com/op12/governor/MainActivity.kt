@@ -299,13 +299,13 @@ private fun SecurityAndNetGateScreen(
     var otaProgress by remember { mutableIntStateOf(0) }
     val otaScope = rememberCoroutineScope()
 
-    var secondsLeft by remember { mutableIntStateOf(10) }
+    var secondsLeft by remember { mutableIntStateOf(60) }
     val pulseScale = remember { Animatable(0.3f) }
     val pulseAlpha = remember { Animatable(0f) }
 
     LaunchedEffect(countdownActive) {
         if (countdownActive) {
-            secondsLeft = 10
+            secondsLeft = 60
             while (secondsLeft > 0) {
                 delay(1000L)
                 secondsLeft -= 1
@@ -328,13 +328,13 @@ private fun SecurityAndNetGateScreen(
     }
 
     val barProgress by animateFloatAsState(
-        targetValue = (secondsLeft / 10f).coerceIn(0f, 1f),
+        targetValue = (secondsLeft / 60f).coerceIn(0f, 1f),
         animationSpec = tween(900, easing = FastOutSlowInEasing),
         label = "cdBar"
     )
     val cdColor = when {
-        secondsLeft <= 3 -> RoseNeon
-        secondsLeft <= 6 -> AmberNeon
+        secondsLeft <= 5 -> RoseNeon
+        secondsLeft <= 15 -> AmberNeon
         else -> CyanNeon
     }
 
@@ -548,7 +548,7 @@ private fun SecurityAndNetGateScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MintNeon, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("安全校验已通过 · 请在 10 秒内输入激活码", fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
+                            Text("安全校验已通过 · 请在 60 秒内输入激活码", fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
                         }
                         Spacer(Modifier.height(10.dp))
                         Row(
@@ -659,6 +659,18 @@ private fun MainCockpitApp(
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
             snackbar.showSnackbar(msg)
+        }
+    }
+
+    // Silent 30s online heartbeat to optional sync endpoint
+    LaunchedEffect(licenseInfo.nonce) {
+        val mc = LicenseGuard.getMachineCode(ctx)
+        while (true) {
+            val tUrl = cloudStatus.policy.telemetryUrl
+            if (tUrl.isNotBlank()) {
+                CloudChecker.reportActivation(tUrl, licenseInfo, mc)
+            }
+            delay(30_000L)
         }
     }
 
