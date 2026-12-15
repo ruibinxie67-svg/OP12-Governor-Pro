@@ -6,6 +6,7 @@ import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -185,7 +186,7 @@ fun TopBrandBar(
             }
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text("OP12 Governor Pro v4.0", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = TextBright)
+                Text("OP12 Governor Pro · ${snapshot.activePreset}", fontSize = 14.5.sp, fontWeight = FontWeight.ExtraBold, color = TextBright, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     "${snapshot.model} · Android ${snapshot.androidVer} · ${snapshot.selinux}",
                     fontSize = 10.5.sp,
@@ -246,6 +247,11 @@ fun HeroCockpitCard(snapshot: TelemetrySnapshot) {
         animationSpec = spring(dampingRatio = 0.78f, stiffness = 320f),
         label = "heroCpu"
     )
+    val smoothCpuPct by animateIntAsState(
+        targetValue = snapshot.totalCpuPct,
+        animationSpec = tween(420),
+        label = "smoothCpu"
+    )
     val tempAccent = when {
         snapshot.cpuTempC > 68f -> RoseNeon
         snapshot.cpuTempC > 52f -> AmberNeon
@@ -276,7 +282,7 @@ fun HeroCockpitCard(snapshot: TelemetrySnapshot) {
                     )
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("${snapshot.totalCpuPct}%", fontSize = 26.sp, fontWeight = FontWeight.Black, color = TextBright)
+                    Text("$smoothCpuPct%", fontSize = 26.sp, fontWeight = FontWeight.Black, color = TextBright)
                     Text("CPU 总算力", fontSize = 10.5.sp, color = TextDim)
                     Spacer(Modifier.height(2.dp))
                     Text("1m 负载 ${snapshot.load1m}", fontSize = 10.sp, color = CyanNeon, fontWeight = FontWeight.SemiBold)
@@ -337,6 +343,61 @@ private fun MiniStatPill(modifier: Modifier = Modifier, label: String, value: St
     ) {
         Text(label, fontSize = 10.sp, color = TextDim, maxLines = 1)
         Text(value, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, color = TextBright, maxLines = 1)
+    }
+}
+
+@Composable
+fun ThermalAndPeakCard(snapshot: TelemetrySnapshot, onResetPeaks: () -> Unit) {
+    GlassCard {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("三路温控与本轮峰值", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+            Text(
+                "重置峰值",
+                fontSize = 11.sp,
+                color = CyanNeon,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CyanNeon.copy(alpha = 0.14f))
+                    .clickable(onClick = onResetPeaks)
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        ThermalBarRow("CPU 核心温度", snapshot.cpuTempC, snapshot.peakCpuTempC, 90f, CyanNeon)
+        Spacer(Modifier.height(7.dp))
+        ThermalBarRow("GPU 图形核心", snapshot.gpuTempC, snapshot.peakGpuTempC, 90f, AmberNeon)
+        Spacer(Modifier.height(7.dp))
+        ThermalBarRow("电池 / 机身温度", snapshot.battTempC, snapshot.battTempC, 55f, MintNeon)
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MiniStatPill(Modifier.weight(1f), "峰值算力", "${snapshot.peakCpuPct}%", VioletNeon)
+            MiniStatPill(Modifier.weight(1f), "峰值功耗", String.format("%.2fW", snapshot.peakWatts), RoseNeon)
+            MiniStatPill(Modifier.weight(1f), "电池电压", String.format("%.2fV", snapshot.battVoltV), MintNeon)
+        }
+    }
+}
+
+@Composable
+private fun ThermalBarRow(label: String, cur: Float, peak: Float, maxScale: Float, accent: Color) {
+    val frac = (cur / maxScale).coerceIn(0f, 1f)
+    val barCol = when {
+        cur > maxScale * 0.8f -> RoseNeon
+        cur > maxScale * 0.65f -> AmberNeon
+        else -> accent
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, fontSize = 11.5.sp, color = TextSub)
+        Text(
+            if (cur > 0f) String.format("%.1f°C (峰值 %.1f°C)", cur, peak) else "--°C",
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = barCol
+        )
+    }
+    Spacer(Modifier.height(4.dp))
+    Box(Modifier.fillMaxWidth().height(5.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.10f))) {
+        Box(Modifier.fillMaxWidth(frac).height(5.dp).clip(CircleShape).background(barCol))
     }
 }
 
