@@ -4,9 +4,9 @@
   "latestVersionName": "4.0.0",
   "updateUrl": "https:\/\/github.com\/ruibinxie67-svg\/OP12-Governor-Pro\/actions",
   "changelog": "v4.0.0 旗舰安全版：公网时间防改时校验、云端拉黑吊销、强制覆盖更新、实时卡密倒计时与 Top 进程监控。",
-  "announcement": "6",
-  "maintenanceMode": true,
-  "maintenanceMsg": "3",
+  "announcement": "",
+  "maintenanceMode": false,
+  "maintenanceMsg": "",
   "revokedMachines": [],
   "revokedNonces": []
 }
