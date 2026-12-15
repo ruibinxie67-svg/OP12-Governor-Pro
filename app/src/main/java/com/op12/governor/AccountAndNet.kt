@@ -38,7 +38,8 @@ data class CloudPolicy(
     val revokedMachines: Set<String> = emptySet(),
     val revokedNonces: Set<String> = emptySet(),
     val updatedAt: Long = 0L,
-    val telemetryUrl: String = ""
+    val telemetryUrl: String = "",
+    val updateEnabled: Boolean = true
 )
 
 data class CloudStatus(
@@ -56,8 +57,8 @@ data class CloudStatus(
         return netSyncTimeSec + elapsedSec
     }
 
-    fun forceUpdateRequired(): Boolean = online && BuildConfig.VERSION_CODE < policy.minVersionCode
-    fun optionalUpdateAvailable(): Boolean = online && BuildConfig.VERSION_CODE < policy.latestVersionCode
+    fun forceUpdateRequired(): Boolean = online && policy.updateEnabled && BuildConfig.VERSION_CODE < policy.minVersionCode
+    fun optionalUpdateAvailable(): Boolean = online && policy.updateEnabled && BuildConfig.VERSION_CODE < policy.latestVersionCode
 }
 
 data class LicenseInfo(
@@ -465,7 +466,8 @@ object CloudChecker {
             revokedMachines = machines,
             revokedNonces = nonces,
             updatedAt = obj.optLong("updatedAt", 0L),
-            telemetryUrl = obj.optString("telemetryUrl", "")
+            telemetryUrl = obj.optString("telemetryUrl", ""),
+            updateEnabled = obj.optBoolean("updateEnabled", true)
         )
     }
 }
