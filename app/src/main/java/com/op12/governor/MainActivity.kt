@@ -148,7 +148,7 @@ fun OP12GovernorRoot() {
             }
             // Silent automatic background check every 45s (no user button needed)
             while (true) {
-                delay(45_000L)
+                delay(1_000L)
                 val next = CloudChecker.syncPolicyAndTime()
                 if (next.online) {
                     cloudStatus = next
