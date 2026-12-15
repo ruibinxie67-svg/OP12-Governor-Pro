@@ -2,16 +2,19 @@ package com.op12.governor
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Debug
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyFactory
@@ -20,13 +23,18 @@ import java.security.spec.X509EncodedKeySpec
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+private const val DEFAULT_OTA_APK_URL =
+    "https://github.com/ruibinxie67-svg/OP12-Governor-Pro/releases/latest/download/OP12-Governor-Pro.apk"
+
 data class CloudPolicy(
     val minVersionCode: Int = 400,
     val latestVersionCode: Int = 400,
     val latestVersionName: String = "4.0.0",
-    val updateUrl: String = "https://github.com/ruibinxie67-svg/OP12-Governor-Pro/actions",
+    val updateUrl: String = DEFAULT_OTA_APK_URL,
     val changelog: String = "",
     val announcement: String = "",
+    val maintenanceMode: Boolean = false,
+    val maintenanceMsg: String = "",
     val revokedMachines: Set<String> = emptySet(),
     val revokedNonces: Set<String> = emptySet()
 )
@@ -160,6 +168,26 @@ object LicenseGuard {
         return "OP12-${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 14)}"
     }
 
+    fun buildDeviceApplyCode(ctx: Context, socName: String = "", gpuName: String = "", kernelVer: String = ""): String {
+        val mc = getMachineCode(ctx)
+        val soc = socName.ifBlank { if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE }
+        val json = JSONObject().apply {
+            put("mc", mc)
+            put("brand", Build.MANUFACTURER)
+            put("model", Build.MODEL)
+            put("device", Build.DEVICE)
+            put("android", Build.VERSION.RELEASE)
+            put("sdk", Build.VERSION.SDK_INT)
+            put("soc", soc)
+            put("gpu", gpuName.ifBlank { "Adreno/Mali" })
+            put("kernel", kernelVer.ifBlank { System.getProperty("os.version") ?: "--" })
+            put("appVer", BuildConfig.VERSION_NAME)
+            put("appCode", BuildConfig.VERSION_CODE)
+        }
+        val b64 = Base64.encodeToString(json.toString().toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        return "DEV1.$b64"
+    }
+
     fun inspectSavedLicense(ctx: Context, cloudStatus: CloudStatus): LicenseInfo {
         val netTime = cloudStatus.currentNetTimeSec()
         if (!cloudStatus.online || netTime <= 0L) {
@@ -290,7 +318,7 @@ object CloudChecker {
                 readTimeout = 6000
                 useCaches = false
                 setRequestProperty("Cache-Control", "no-cache")
-                setRequestProperty("User-Agent", "OP12-Governor-Pro/4.0")
+                setRequestProperty("User-Agent", "OP12-Governor-Pro/${BuildConfig.VERSION_NAME}")
             }
             val code = conn.responseCode
             if (code !in 200..299) {
@@ -356,11 +384,84 @@ object CloudChecker {
             minVersionCode = obj.optInt("minVersionCode", 400),
             latestVersionCode = obj.optInt("latestVersionCode", 400),
             latestVersionName = obj.optString("latestVersionName", "4.0.0"),
-            updateUrl = obj.optString("updateUrl", "https://github.com/ruibinxie67-svg/OP12-Governor-Pro/actions"),
+            updateUrl = obj.optString("updateUrl", DEFAULT_OTA_APK_URL).ifBlank { DEFAULT_OTA_APK_URL },
             changelog = obj.optString("changelog", ""),
             announcement = obj.optString("announcement", ""),
+            maintenanceMode = obj.optBoolean("maintenanceMode", false),
+            maintenanceMsg = obj.optString("maintenanceMsg", ""),
             revokedMachines = machines,
             revokedNonces = nonces
         )
+    }
+}
+
+object ApkUpdater {
+    suspend fun downloadAndInstall(
+        ctx: Context,
+        downloadUrl: String,
+        onProgress: (Int) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val otaDir = File(ctx.cacheDir, "ota").apply { mkdirs() }
+            val apkFile = File(otaDir, "OP12-Governor-Pro-update.apk")
+            if (apkFile.exists()) apkFile.delete()
+
+            var currentUrl = downloadUrl.ifBlank { DEFAULT_OTA_APK_URL }
+            var conn: HttpURLConnection? = null
+            for (hop in 0..5) {
+                val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 10000
+                    readTimeout = 20000
+                    setRequestProperty("User-Agent", "OP12-Governor-Pro/${BuildConfig.VERSION_NAME}")
+                }
+                val code = c.responseCode
+                if (code in 300..399) {
+                    val loc = c.getHeaderField("Location") ?: error("重定向地址为空")
+                    c.disconnect()
+                    currentUrl = loc
+                    continue
+                }
+                conn = c
+                break
+            }
+            val activeConn = conn ?: error("下载重定向次数过多")
+            val code = activeConn.responseCode
+            if (code !in 200..299) {
+                activeConn.disconnect()
+                error("安装包下载失败 HTTP $code")
+            }
+
+            val total = activeConn.contentLengthLong
+            var downloaded = 0L
+            activeConn.inputStream.use { input ->
+                FileOutputStream(apkFile).use { output ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        output.write(buf, 0, read)
+                        downloaded += read
+                        if (total > 0L) {
+                            onProgress(((downloaded * 100L) / total).toInt().coerceIn(0, 100))
+                        } else {
+                            onProgress(-1)
+                        }
+                    }
+                }
+            }
+            activeConn.disconnect()
+            onProgress(100)
+
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", apkFile)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            withContext(Dispatchers.Main) {
+                ctx.startActivity(intent)
+            }
+        }
     }
 }
