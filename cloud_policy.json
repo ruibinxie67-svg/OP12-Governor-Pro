@@ -7,9 +7,7 @@
   "announcement": "",
   "maintenanceMode": false,
   "maintenanceMsg": "",
-  "revokedMachines": [
-    "OP12-14A6-F452-CCFF-18"
-  ],
+  "revokedMachines": [],
   "revokedNonces": [
     "BBCA95AD",
     "D7598321",
@@ -19,7 +17,7 @@
     "D09D482E",
     "443668C8"
   ],
-  "updatedAt": 1797375128,
+  "updatedAt": 1797375134,
   "telemetryUrl": "https:\/\/alert-grubworm-255364.upstash.io|https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev",
   "telemetryAnonKey": "gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA|gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA",
   "updateEnabled": false,
