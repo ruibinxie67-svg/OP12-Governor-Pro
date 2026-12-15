@@ -607,8 +607,8 @@ private fun SecurityAndNetGateScreen(
                                 if (res.valid) {
                                     val tUrl = cloudStatus.policy.telemetryUrl
                                     if (tUrl.isNotBlank()) {
-                                        scope.launch {
-                                            CloudPolicyManager.reportActivation(tUrl, res, machineCode)
+                                        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                                            CloudChecker.reportActivation(tUrl, res, machineCode)
                                         }
                                     }
                                     onActivated(res)
@@ -711,7 +711,7 @@ private fun MainCockpitApp(
             if (cloudStatus.optionalUpdateAvailable() && dismissedUpdateVer != cloudStatus.policy.latestVersionCode) {
                 AlertDialog(
                     onDismissRequest = { if (!optDialogDownloading) dismissedUpdateVer = cloudStatus.policy.latestVersionCode },
-                    containerColor = BgElevated,
+                    containerColor = Color(0xFF0E1729),
                     title = {
                         Text(
                             "发现新版本 v${cloudStatus.policy.latestVersionName}",
@@ -722,16 +722,16 @@ private fun MainCockpitApp(
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (cloudStatus.policy.changelog.isNotBlank()) {
-                                Text(cloudStatus.policy.changelog, color = TextPrimary, fontSize = 13.sp)
+                                Text(cloudStatus.policy.changelog, color = TextBright, fontSize = 13.sp)
                             } else {
-                                Text("云端已发布新版安装包，建议立即下载更新以获得最新优化。", color = TextPrimary, fontSize = 13.sp)
+                                Text("云端已发布新版安装包，建议立即下载更新以获得最新优化。", color = TextBright, fontSize = 13.sp)
                             }
                             if (optDialogDownloading) {
                                 LinearProgressIndicator(
                                     progress = { optDialogPct / 100f },
                                     modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
                                     color = CyanNeon,
-                                    trackColor = CardBorder
+                                    trackColor = Color(0xFF1E293B)
                                 )
                                 Text("正在下载安装包... $optDialogPct%", color = CyanNeon, fontSize = 12.sp)
                             }
@@ -759,7 +759,7 @@ private fun MainCockpitApp(
                             enabled = !optDialogDownloading,
                             onClick = { dismissedUpdateVer = cloudStatus.policy.latestVersionCode }
                         ) {
-                            Text("稍后再说", color = TextSecondary)
+                            Text("稍后再说", color = TextDim)
                         }
                     }
                 )
