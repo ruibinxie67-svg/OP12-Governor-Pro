@@ -336,10 +336,15 @@ object CloudChecker {
         "https://cdn.jsdelivr.net/gh/ruibinxie67-svg/OP12-Governor-Pro@main/cloud_policy.json",
         "https://fastly.jsdelivr.net/gh/ruibinxie67-svg/OP12-Governor-Pro@main/cloud_policy.json"
     )
+    @Volatile
+    private var preferredMirrorIdx = 0
 
     suspend fun syncPolicyAndTime(): CloudStatus = withContext(Dispatchers.IO) {
         var lastErr = "未检测到可用网络"
-        for (mirror in POLICY_MIRRORS) {
+        val startIdx = preferredMirrorIdx
+        val ordered = (0 until POLICY_MIRRORS.size).map { (startIdx + it) % POLICY_MIRRORS.size }
+        for (idx in ordered) {
+            val mirror = POLICY_MIRRORS[idx]
             val attempt = runCatching {
                 val url = URL("$mirror?t=${SystemClock.elapsedRealtime()}")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -376,7 +381,10 @@ object CloudChecker {
                     policy = policy
                 )
             }
-            if (attempt.isSuccess) return@withContext attempt.getOrThrow()
+            if (attempt.isSuccess) {
+                preferredMirrorIdx = idx
+                return@withContext attempt.getOrThrow()
+            }
             lastErr = attempt.exceptionOrNull()?.message ?: lastErr
         }
         CloudStatus(online = false, error = lastErr)
