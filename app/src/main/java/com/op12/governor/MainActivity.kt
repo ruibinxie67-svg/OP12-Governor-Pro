@@ -14,7 +14,12 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -85,6 +90,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -731,6 +737,13 @@ private fun MainCockpitApp(
 
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
             TopBrandBar(snapshot, countdownText, expiringSoon)
+            FluidSyncPill(
+                cloudStatus = cloudStatus,
+                onRefresh = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onRefreshCloud()
+                }
+            )
 
             var dismissedUpdateVer by remember { mutableIntStateOf(0) }
             var optDialogDownloading by remember { mutableStateOf(false) }
@@ -1617,5 +1630,85 @@ private fun GuardScreen(
                 ) { Text("复制设备硬件信息", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
         }
+    }
+}
+
+@Composable
+private fun FluidSyncPill(
+    cloudStatus: CloudStatus,
+    onRefresh: () -> Unit
+) {
+    val inf = rememberInfiniteTransition(label = "op12Fluid")
+    val pulse by inf.animateFloat(
+        initialValue = 0.85f,
+        targetValue = 1.35f,
+        animationSpec = infiniteRepeatable(tween(1400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "pulse"
+    )
+    val spin by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        label = "spin"
+    )
+    val dotColor = when {
+        cloudStatus.realtimeChannelOk -> MintNeon
+        cloudStatus.online -> CyanNeon
+        else -> AmberWarn
+    }
+    val borderBrush = Brush.linearGradient(
+        listOf(dotColor.copy(alpha = 0.45f), Color.White.copy(alpha = 0.08f))
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp)
+            .clip(CircleShape)
+            .background(Color(0xFF0E1729).copy(alpha = 0.78f))
+            .border(0.65.dp, borderBrush, CircleShape)
+            .clickable(onClick = onRefresh)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(13.dp)) {
+                if (cloudStatus.online) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .scale(pulse)
+                            .alpha(0.32f)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(6.5.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+            }
+            Spacer(Modifier.width(7.dp))
+            val srcLabel = cloudStatus.timeSource.ifBlank { if (cloudStatus.online) "多通道并发" else "离线核验" }
+            val msLabel = if (cloudStatus.syncLatencyMs > 0L) " · ${cloudStatus.syncLatencyMs}ms" else ""
+            val rtLabel = if (cloudStatus.realtimeChannelOk) " · 实时直连" else ""
+            Text(
+                text = "流体云 · $srcLabel$msLabel$rtLabel",
+                color = TextBright,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+        Icon(
+            imageVector = Icons.Rounded.Refresh,
+            contentDescription = "刷新云端",
+            tint = CyanNeon,
+            modifier = Modifier
+                .size(14.dp)
+                .rotate(if (cloudStatus.checking) spin else 0f)
+        )
     }
 }
