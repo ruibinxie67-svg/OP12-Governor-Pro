@@ -573,6 +573,7 @@ private fun MainCockpitApp(
         }
     }
 
+    // 1-second authoritative countdown & anti-tamper watchdog
     LaunchedEffect(cloudStatus, licenseInfo) {
         while (true) {
             delay(1000L)
@@ -673,6 +674,14 @@ private fun MainCockpitApp(
                         onToggleClusterLegend = { name ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             hiddenClusters[name] = !(hiddenClusters[name] ?: false)
+                        },
+                        onResetPeaks = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            RootEngine.resetPeaks()
+                            scope.launch {
+                                snapshot = RootEngine.pollTelemetry()
+                                toast("本轮温控与功耗峰值已重置")
+                            }
                         }
                     )
                     1 -> TuningScreen(
@@ -851,7 +860,8 @@ private fun CockpitScreen(
     paused: Boolean,
     pollIntervalMs: Int,
     onToggleRate: () -> Unit,
-    onToggleClusterLegend: (String) -> Unit
+    onToggleClusterLegend: (String) -> Unit,
+    onResetPeaks: () -> Unit
 ) {
     LazyColumn(
         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 96.dp),
@@ -909,6 +919,7 @@ private fun CockpitScreen(
         }
 
         item { WaferTopologyCard(snapshot) }
+        item { ThermalAndPeakCard(snapshot, onResetPeaks) }
         item { MemoryAndKernelCard(snapshot) }
         item { TopProcessesCard(snapshot) }
 
@@ -1134,9 +1145,12 @@ private fun TuningScreen(
                     }
                 }
 
-                GlassCard {
+                GlassCard(glowAccent = if (dirty) AmberNeon else null) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Adreno 750 三通道调控", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                        Column {
+                            Text("Adreno 750 三通道调控", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                            Text("${g.minHz / 1_000_000L}-${g.maxHz / 1_000_000L} MHz · ${g.gov.ifEmpty { "default" }}", fontSize = 11.sp, color = TextDim)
+                        }
                         Text("${g.curHz / 1_000_000L} MHz", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = AmberNeon)
                     }
                     Spacer(Modifier.height(8.dp))
@@ -1164,6 +1178,28 @@ private fun TuningScreen(
                         enabled = freqs.size > 1,
                         colors = SliderDefaults.colors(thumbColor = AmberNeon, activeTrackColor = AmberNeon, inactiveTrackColor = Color.White.copy(alpha = 0.16f))
                     )
+                    if (g.availGovs.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            g.availGovs.forEach { gov ->
+                                val active = gov == selGov
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(if (active) AmberNeon.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f))
+                                        .border(1.dp, if (active) AmberNeon else Color.White.copy(alpha = 0.18f), CircleShape)
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            dirty = true
+                                            selGov = gov
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(gov, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (active) TextBright else TextSub)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
                     Button(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
