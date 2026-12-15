@@ -607,11 +607,19 @@ private fun SecurityAndNetGateScreen(
                                 if (res.valid) {
                                     val tUrl = cloudStatus.policy.telemetryUrl
                                     if (tUrl.isNotBlank()) {
-                                        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                                            CloudChecker.reportActivation(tUrl, res, machineCode)
+                                        otaScope.launch {
+                                            val claimRes = CloudChecker.claimCard(tUrl, res.nonce, machineCode)
+                                            if (claimRes.isFailure) {
+                                                LicenseGuard.revokeLicense(ctx)
+                                                errorMsg = claimRes.exceptionOrNull()?.message ?: "该卡密已绑定其他设备"
+                                            } else {
+                                                CloudChecker.reportActivation(tUrl, res, machineCode)
+                                                onActivated(res)
+                                            }
                                         }
+                                    } else {
+                                        onActivated(res)
                                     }
-                                    onActivated(res)
                                 } else {
                                     errorMsg = res.error
                                 }
@@ -684,7 +692,8 @@ private fun MainCockpitApp(
                 onLicenseInvalidated(threat)
                 break
             }
-            if (licenseInfo.isExpiredAt(nowNetSec)) {
+            val myMc = LicenseGuard.getMachineCode(ctx)
+            if (licenseInfo.isExpiredAt(nowNetSec, cloudStatus.policy, myMc)) {
                 onLicenseInvalidated("授权已到期（公网时间实时核验），请重新输入注册码")
                 break
             }
@@ -708,7 +717,9 @@ private fun MainCockpitApp(
         }
     }
 
-    val countdownText = licenseInfo.formatRemaining(nowNetSec)
+    val myMc = remember { LicenseGuard.getMachineCode(ctx) }
+    val effExpSec = licenseInfo.effectiveExpSec(cloudStatus.policy, myMc)
+    val countdownText = licenseInfo.formatRemaining(nowNetSec, cloudStatus.policy, myMc)
     val expiringSoon = licenseInfo.expSec > 0L && (licenseInfo.expSec - nowNetSec) in 1L..300L
 
     Box(modifier = Modifier.fillMaxSize()) {
