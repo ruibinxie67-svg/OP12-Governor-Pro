@@ -146,7 +146,7 @@ fun OP12GovernorRoot() {
             if (status.online) {
                 licenseInfo = LicenseGuard.inspectSavedLicense(ctx, status)
             }
-            // Silent automatic background check every 45s (no user button needed)
+            // Silent automatic background check every 1s (sticky mirror, non-overlapping)
             while (true) {
                 delay(1_000L)
                 val next = CloudChecker.syncPolicyAndTime()
@@ -690,8 +690,8 @@ private fun MainCockpitApp(
         }
     }
 
-    val countdownText = LicenseGuard.formatCountdown(licenseInfo, nowNetSec)
-    val expiringSoon = !licenseInfo.permanent && licenseInfo.expiresAtSec > 0L && (licenseInfo.expiresAtSec - nowNetSec) in 1L..300L
+    val countdownText = licenseInfo.formatRemaining(nowNetSec)
+    val expiringSoon = licenseInfo.expSec > 0L && (licenseInfo.expSec - nowNetSec) in 1L..300L
 
     Box(modifier = Modifier.fillMaxSize()) {
         AuroraLiquidBackground()
