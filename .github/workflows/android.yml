@@ -27,17 +27,17 @@ jobs:
         with:
           gradle-version: "8.11.1"
 
-      - name: Generate Release Signing Keystore
+      - name: Restore Fixed Release Signing Keystore
+        env:
+          SECRET_JKS: ${{ secrets.RELEASE_KEYSTORE_B64 }}
         run: |
-          keytool -genkeypair -v \
-            -keystore app/release.jks \
-            -alias op12key \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -storepass op12governor \
-            -keypass op12governor \
-            -dname "CN=OP12GovernorPro,O=OP12Lab,C=CN"
+          if [ -n "$SECRET_JKS" ]; then
+            echo "$SECRET_JKS" | base64 -d > app/release.jks
+          else
+            cat << 'KEYSTORE_END' | base64 -d > app/release.jks
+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
+KEYSTORE_END
+          fi
 
       - name: Build Signed Release APK
         run: gradle :app:assembleRelease --no-daemon
@@ -60,7 +60,7 @@ jobs:
         with:
           tag_name: latest
           name: OP12 Governor Pro Latest
-          body: "自动构建签名版 APK（支持应用内直接下载更新）"
+          body: "自动构建统一签名版 APK（支持应用内直接下载覆盖更新，保留激活与配置）"
           files: app/build/outputs/apk/release/OP12-Governor-Pro.apk
           make_latest: true
         env:
