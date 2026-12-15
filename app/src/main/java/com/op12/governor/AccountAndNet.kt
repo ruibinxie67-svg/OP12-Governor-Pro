@@ -10,10 +10,14 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
 import androidx.core.content.FileProvider
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,6 +28,7 @@ import java.net.URL
 import java.security.KeyFactory
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -56,7 +61,8 @@ data class CloudStatus(
     val timeSource: String = "",
     val policy: CloudPolicy = CloudPolicy(),
     val error: String = "",
-    val realtimeChannelOk: Boolean = false
+    val realtimeChannelOk: Boolean = false,
+    val syncLatencyMs: Long = 0L
 ) {
     fun currentNetTimeSec(): Long {
         if (netSyncTimeSec <= 0L || netSyncElapsedMs <= 0L) return 0L
@@ -342,20 +348,23 @@ object LicenseGuard {
 }
 
 object CloudChecker {
+    init {
+        System.setProperty("http.keepAlive", "true")
+        System.setProperty("http.maxConnections", "16")
+    }
+
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val POLICY_MIRRORS = listOf(
         "https://ghfast.top/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://gh-proxy.com/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://mirror.ghproxy.com/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
-        "https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://cdn.jsdelivr.net/gh/ruibinxie67-svg/OP12-Governor-Pro@main/cloud_policy.json",
-        "https://fastly.jsdelivr.net/gh/ruibinxie67-svg/OP12-Governor-Pro@main/cloud_policy.json"
+        "https://fastly.jsdelivr.net/gh/ruibinxie67-svg/OP12-Governor-Pro@main/cloud_policy.json",
+        "https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json"
     )
     @Volatile
-    private var preferredMirrorIdx = 0
-    @Volatile
     private var lastAppliedUpdatedAt = 0L
-    @Volatile
-    private var fallbackPollCount = 0
 
     private fun splitChannels(urls: String, keys: String): List<Pair<String, String>> {
         val uList = urls.split('|', ',', '\n').map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }
@@ -385,8 +394,8 @@ object CloudChecker {
             val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = 2500
-                readTimeout = 2500
+                connectTimeout = 1800
+                readTimeout = 2200
                 setRequestProperty("Authorization", "Bearer ${token.trim()}")
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
@@ -404,109 +413,145 @@ object CloudChecker {
         }.getOrNull()
     }
 
-    suspend fun syncPolicyAndTime(ctx: Context? = null): CloudStatus = withContext(Dispatchers.IO) {
-        var lastErr = "未检测到可用网络"
-        val startIdx = if (preferredMirrorIdx >= 4 && (++fallbackPollCount % 10 == 0)) 0 else preferredMirrorIdx
-        val ordered = (0 until POLICY_MIRRORS.size).map { (startIdx + it) % POLICY_MIRRORS.size }
-
-        var githubPolicy: CloudPolicy? = null
-        var netSec = 0L
-        var timeSource = "Cloud"
-
-        for (idx in ordered) {
-            val mirror = POLICY_MIRRORS[idx]
-            val attempt = runCatching {
-                val url = URL("$mirror?t=${System.currentTimeMillis()}")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 2000
-                    readTimeout = 3000
-                    useCaches = false
-                    setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
-                    setRequestProperty("Pragma", "no-cache")
-                    setRequestProperty("User-Agent", "OP12-Governor-Pro/${BuildConfig.VERSION_NAME}")
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) {
+    private suspend fun raceMirrorsFast(): Triple<CloudPolicy, Long, String>? = coroutineScope {
+        val winner = CompletableDeferred<Triple<CloudPolicy, Long, String>?>()
+        val remaining = AtomicInteger(POLICY_MIRRORS.size)
+        val jobs = POLICY_MIRRORS.map { mirror ->
+            launch(Dispatchers.IO) {
+                val res = runCatching {
+                    val url = URL("$mirror?t=${System.currentTimeMillis()}")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 1800
+                        readTimeout = 2200
+                        useCaches = false
+                        setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+                        setRequestProperty("Pragma", "no-cache")
+                        setRequestProperty("User-Agent", "OP12-Governor-Pro/${BuildConfig.VERSION_NAME}")
+                    }
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        conn.disconnect()
+                        error("HTTP $code")
+                    }
+                    val body = conn.inputStream.bufferedReader().readText()
+                    val sec = conn.date / 1000L
                     conn.disconnect()
-                    error("HTTP $code")
+                    val parsed = parsePolicy(body)
+                    if (parsed.updatedAt > 0L && parsed.updatedAt < lastAppliedUpdatedAt) {
+                        error("CDN缓存版本过旧")
+                    }
+                    Triple(parsed, sec, "Cloud")
                 }
-                val body = conn.inputStream.bufferedReader().readText()
-                var sec = conn.date / 1000L
-                conn.disconnect()
-                var src = "Cloud"
-                if (sec <= 0L) {
-                    sec = fetchFallbackNetTimeSec()
-                    src = "HTTPS"
+                if (res.isSuccess) {
+                    winner.complete(res.getOrThrow())
+                } else if (remaining.decrementAndGet() == 0) {
+                    winner.complete(null)
                 }
-                if (sec <= 0L) error("时间校验失败")
-                val parsed = parsePolicy(body)
-                if (parsed.updatedAt > 0L && parsed.updatedAt < lastAppliedUpdatedAt) {
-                    error("CDN缓存版本过旧")
-                }
-                Triple(parsed, sec, src)
             }
-            if (attempt.isSuccess) {
-                preferredMirrorIdx = idx
-                val (p, s, src) = attempt.getOrThrow()
-                githubPolicy = p
-                netSec = s
-                timeSource = src
-                break
-            }
-            lastErr = attempt.exceptionOrNull()?.message ?: lastErr
         }
+        val result = winner.await()
+        jobs.forEach { it.cancel() }
+        result
+    }
 
+    suspend fun syncPolicyAndTime(ctx: Context? = null): CloudStatus = withContext(Dispatchers.IO) {
+        val t0 = System.currentTimeMillis()
         val cached = ctx?.let { LicenseGuard.getCachedTelemetry(it) }
-        val activeTelemUrl = githubPolicy?.telemetryUrl?.ifBlank { cached?.first ?: "" } ?: (cached?.first ?: "")
-        val activeTelemKey = githubPolicy?.telemetryAnonKey?.ifBlank { cached?.second ?: "" } ?: (cached?.second ?: "")
-        if (ctx != null && activeTelemUrl.isNotBlank()) {
-            LicenseGuard.saveCachedTelemetry(ctx, activeTelemUrl, activeTelemKey)
-        }
+        val cachedUrl = cached?.first ?: ""
+        val cachedKey = cached?.second ?: ""
+        val cachedChannels = splitChannels(cachedUrl, cachedKey)
 
-        val channels = splitChannels(activeTelemUrl, activeTelemKey)
-        val upstashPolicy = channels.firstOrNull { isUpstash(it.first) && it.second.isNotBlank() }?.let { (u, k) ->
-            fetchUpstashPolicySync(u, k)
-        }
-
-        if (githubPolicy == null && upstashPolicy == null) {
-            return@withContext CloudStatus(online = false, error = lastErr)
-        }
-
-        if (netSec <= 0L) {
-            netSec = fetchFallbackNetTimeSec()
-            timeSource = "HTTPS"
-        }
-        if (netSec <= 0L) {
-            return@withContext CloudStatus(online = false, error = "公网授时失败")
-        }
-
-        val finalPolicy = when {
-            upstashPolicy != null && githubPolicy != null -> {
-                if (upstashPolicy.updatedAt >= githubPolicy.updatedAt) {
-                    upstashPolicy.copy(
-                        telemetryUrl = upstashPolicy.telemetryUrl.ifBlank { githubPolicy.telemetryUrl },
-                        telemetryAnonKey = upstashPolicy.telemetryAnonKey.ifBlank { githubPolicy.telemetryAnonKey }
-                    )
-                } else githubPolicy
+        // Race Upstash cached policy + All GitHub/CDN mirrors + China Net Time in PARALLEL!
+        coroutineScope {
+            val upstashFastJob = async {
+                cachedChannels.firstOrNull { isUpstash(it.first) && it.second.isNotBlank() }?.let { (u, k) ->
+                    fetchUpstashPolicySync(u, k)
+                }
             }
-            upstashPolicy != null -> upstashPolicy
-            else -> githubPolicy!!
-        }
+            val timeFastJob = async { fetchFallbackNetTimeSecFast() }
+            val mirrorRaceJob = async { raceMirrorsFast() }
 
-        if (finalPolicy.updatedAt > lastAppliedUpdatedAt) {
-            lastAppliedUpdatedAt = finalPolicy.updatedAt
-        }
+            val upstashFast = upstashFastJob.await()
+            if (upstashFast != null) {
+                val netSec = timeFastJob.await()
+                if (netSec > 0L) {
+                    mirrorRaceJob.cancel()
+                    if (upstashFast.updatedAt > lastAppliedUpdatedAt) {
+                        lastAppliedUpdatedAt = upstashFast.updatedAt
+                    }
+                    val finalUrl = upstashFast.telemetryUrl.ifBlank { cachedUrl }
+                    val finalKey = upstashFast.telemetryAnonKey.ifBlank { cachedKey }
+                    if (ctx != null && finalUrl.isNotBlank()) {
+                        LicenseGuard.saveCachedTelemetry(ctx, finalUrl, finalKey)
+                    }
+                    return@coroutineScope CloudStatus(
+                        checking = false,
+                        online = true,
+                        netSyncTimeSec = netSec,
+                        netSyncElapsedMs = SystemClock.elapsedRealtime(),
+                        timeSource = "Upstash",
+                        policy = upstashFast.copy(telemetryUrl = finalUrl, telemetryAnonKey = finalKey),
+                        realtimeChannelOk = true,
+                        syncLatencyMs = System.currentTimeMillis() - t0
+                    )
+                }
+            }
+            val mirrorHit = mirrorRaceJob.await()
+            val githubPolicy = mirrorHit?.first
+            var netSec = mirrorHit?.second ?: 0L
+            var timeSource = mirrorHit?.third ?: "Cloud"
 
-        CloudStatus(
-            checking = false,
-            online = true,
-            netSyncTimeSec = netSec,
-            netSyncElapsedMs = SystemClock.elapsedRealtime(),
-            timeSource = if (upstashPolicy != null) "Upstash" else timeSource,
-            policy = finalPolicy,
-            realtimeChannelOk = upstashPolicy != null
-        )
+            val activeTelemUrl = githubPolicy?.telemetryUrl?.ifBlank { cachedUrl } ?: cachedUrl
+            val activeTelemKey = githubPolicy?.telemetryAnonKey?.ifBlank { cachedKey } ?: cachedKey
+            if (ctx != null && activeTelemUrl.isNotBlank()) {
+                LicenseGuard.saveCachedTelemetry(ctx, activeTelemUrl, activeTelemKey)
+            }
+
+            val upstashPolicy = upstashFast ?: splitChannels(activeTelemUrl, activeTelemKey)
+                .firstOrNull { isUpstash(it.first) && it.second.isNotBlank() }
+                ?.let { (u, k) -> fetchUpstashPolicySync(u, k) }
+
+            if (githubPolicy == null && upstashPolicy == null) {
+                return@coroutineScope CloudStatus(online = false, error = "未检测到可用高速节点")
+            }
+
+            if (netSec <= 0L) {
+                netSec = timeFastJob.await()
+                timeSource = "HTTPS"
+            }
+            if (netSec <= 0L) {
+                return@coroutineScope CloudStatus(online = false, error = "公网授时失败")
+            }
+
+            val finalPolicy = when {
+                upstashPolicy != null && githubPolicy != null -> {
+                    if (upstashPolicy.updatedAt >= githubPolicy.updatedAt) {
+                        upstashPolicy.copy(
+                            telemetryUrl = upstashPolicy.telemetryUrl.ifBlank { githubPolicy.telemetryUrl },
+                            telemetryAnonKey = upstashPolicy.telemetryAnonKey.ifBlank { githubPolicy.telemetryAnonKey }
+                        )
+                    } else githubPolicy
+                }
+                upstashPolicy != null -> upstashPolicy
+                else -> githubPolicy!!
+            }
+
+            if (finalPolicy.updatedAt > lastAppliedUpdatedAt) {
+                lastAppliedUpdatedAt = finalPolicy.updatedAt
+            }
+
+            CloudStatus(
+                checking = false,
+                online = true,
+                netSyncTimeSec = netSec,
+                netSyncElapsedMs = SystemClock.elapsedRealtime(),
+                timeSource = if (upstashPolicy != null) "Upstash" else timeSource,
+                policy = finalPolicy,
+                realtimeChannelOk = upstashPolicy != null,
+                syncLatencyMs = System.currentTimeMillis() - t0
+            )
+        }
     }
 
     suspend fun claimCard(
@@ -544,8 +589,8 @@ object CloudChecker {
                     val qUrl = "https://gitee.com/api/v5/repos/$owner/$repo/issues?access_token=$key&state=open&per_page=20&q=$title"
                     val getConn = (URL(qUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
-                        connectTimeout = 3000
-                        readTimeout = 3000
+                        connectTimeout = 2000
+                        readTimeout = 2500
                     }
                     var foundBound: String? = null
                     if (getConn.responseCode in 200..299) {
@@ -565,8 +610,8 @@ object CloudChecker {
                         val postConn = (URL("https://gitee.com/api/v5/repos/$owner/issues").openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"
                             doOutput = true
-                            connectTimeout = 3000
-                            readTimeout = 3000
+                            connectTimeout = 2000
+                            readTimeout = 2500
                             setRequestProperty("Content-Type", "application/json; charset=utf-8")
                         }
                         val body = JSONObject().apply {
@@ -584,8 +629,8 @@ object CloudChecker {
                     val c1 = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
-                        connectTimeout = 3500
-                        readTimeout = 3500
+                        connectTimeout = 2000
+                        readTimeout = 2500
                         setRequestProperty("Authorization", "Bearer $key")
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
@@ -597,8 +642,8 @@ object CloudChecker {
                         val c2 = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"
                             doOutput = true
-                            connectTimeout = 3500
-                            readTimeout = 3500
+                            connectTimeout = 2000
+                            readTimeout = 2500
                             setRequestProperty("Authorization", "Bearer $key")
                             setRequestProperty("Content-Type", "application/json; charset=utf-8")
                         }
@@ -620,7 +665,7 @@ object CloudChecker {
                     val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
-                        connectTimeout = 2500
+                        connectTimeout = 2000
                         readTimeout = 2500
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
@@ -635,6 +680,7 @@ object CloudChecker {
         return if (alreadyBound) Result.failure(Exception("该卡密已绑定其他设备，禁止一码多用")) else Result.success(Unit)
     }
 
+    // Fastest-first activation report: returns immediately when first channel succeeds while remaining channels finish in background!
     suspend fun reportActivation(
         telemetryUrl: String,
         telemetryAnonKey: String,
@@ -643,12 +689,19 @@ object CloudChecker {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val channels = splitChannels(telemetryUrl, telemetryAnonKey)
         if (channels.isEmpty()) return@withContext Result.failure(Exception("未配置同步通道"))
-        val results = coroutineScope {
-            channels.map { (cleanBase, key) ->
-                async { reportSingleChannel(cleanBase, key, info, machineCode) }
-            }.awaitAll()
+        val firstOk = CompletableDeferred<Result<Unit>>()
+        val remaining = AtomicInteger(channels.size)
+        channels.forEach { (cleanBase, key) ->
+            bgScope.launch {
+                val res = reportSingleChannel(cleanBase, key, info, machineCode)
+                if (res.isSuccess) {
+                    firstOk.complete(res)
+                } else if (remaining.decrementAndGet() == 0) {
+                    firstOk.complete(res)
+                }
+            }
         }
-        results.firstOrNull { it.isSuccess } ?: results.first()
+        firstOk.await()
     }
 
     private fun reportSingleChannel(
@@ -686,8 +739,8 @@ object CloudChecker {
                 val qUrl = "https://gitee.com/api/v5/repos/$owner/$repo/issues?access_token=$key&state=open&per_page=20&q=$title"
                 val getConn = (URL(qUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 3500
-                    readTimeout = 3500
+                    connectTimeout = 2000
+                    readTimeout = 2500
                 }
                 var issueNum = ""
                 if (getConn.responseCode in 200..299) {
@@ -705,8 +758,8 @@ object CloudChecker {
                     val patchConn = (URL("https://gitee.com/api/v5/repos/$owner/issues/$issueNum").openConnection() as HttpURLConnection).apply {
                         requestMethod = "PATCH"
                         doOutput = true
-                        connectTimeout = 3500
-                        readTimeout = 3500
+                        connectTimeout = 2000
+                        readTimeout = 2500
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
                     val body = JSONObject().apply {
@@ -722,8 +775,8 @@ object CloudChecker {
                     val postConn = (URL("https://gitee.com/api/v5/repos/$owner/issues").openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
-                        connectTimeout = 3500
-                        readTimeout = 3500
+                        connectTimeout = 2000
+                        readTimeout = 2500
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
                     val body = JSONObject().apply {
@@ -742,8 +795,8 @@ object CloudChecker {
                 val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
-                    connectTimeout = 4000
-                    readTimeout = 4000
+                    connectTimeout = 2000
+                    readTimeout = 2500
                     setRequestProperty("Authorization", "Bearer $key")
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
@@ -757,8 +810,8 @@ object CloudChecker {
                 val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     doOutput = true
-                    connectTimeout = 3500
-                    readTimeout = 3500
+                    connectTimeout = 2000
+                    readTimeout = 2500
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
                 conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
@@ -769,30 +822,39 @@ object CloudChecker {
         }
     }
 
-    private fun fetchFallbackNetTimeSec(): Long {
+    private suspend fun fetchFallbackNetTimeSecFast(): Long = coroutineScope {
         val probes = listOf(
             "https://www.baidu.com",
             "https://www.qq.com",
             "https://www.taobao.com",
-            "https://cdn.jsdelivr.net",
-            "https://api.github.com"
+            "https://www.aliyun.com"
         )
-        for (p in probes) {
-            val sec = runCatching {
-                val c = (URL(p).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "HEAD"
-                    connectTimeout = 2500
-                    readTimeout = 2500
-                    useCaches = false
+        val winner = CompletableDeferred<Long>()
+        val remaining = AtomicInteger(probes.size)
+        val jobs = probes.map { p ->
+            launch(Dispatchers.IO) {
+                val sec = runCatching {
+                    val c = (URL(p).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "HEAD"
+                        connectTimeout = 1500
+                        readTimeout = 1500
+                        useCaches = false
+                    }
+                    c.connect()
+                    val d = c.date / 1000L
+                    c.disconnect()
+                    d
+                }.getOrDefault(0L)
+                if (sec > 0L) {
+                    winner.complete(sec)
+                } else if (remaining.decrementAndGet() == 0) {
+                    winner.complete(0L)
                 }
-                c.connect()
-                val d = c.date / 1000L
-                c.disconnect()
-                d
-            }.getOrDefault(0L)
-            if (sec > 0L) return sec
+            }
         }
-        return 0L
+        val res = winner.await()
+        jobs.forEach { it.cancel() }
+        res
     }
 
     private fun parsePolicy(jsonText: String): CloudPolicy {
