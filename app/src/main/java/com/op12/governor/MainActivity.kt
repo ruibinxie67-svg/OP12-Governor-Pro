@@ -605,6 +605,12 @@ private fun SecurityAndNetGateScreen(
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 val res = LicenseGuard.activateWithCode(ctx, licenseInput, cloudStatus)
                                 if (res.valid) {
+                                    val tUrl = cloudStatus.policy.telemetryUrl
+                                    if (tUrl.isNotBlank()) {
+                                        scope.launch {
+                                            CloudPolicyManager.reportActivation(tUrl, res, machineCode)
+                                        }
+                                    }
                                     onActivated(res)
                                 } else {
                                     errorMsg = res.error
@@ -699,6 +705,66 @@ private fun MainCockpitApp(
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
             TopBrandBar(snapshot, countdownText, expiringSoon)
 
+            var dismissedUpdateVer by remember { mutableIntStateOf(0) }
+            var optDialogDownloading by remember { mutableStateOf(false) }
+            var optDialogPct by remember { mutableIntStateOf(0) }
+            if (cloudStatus.optionalUpdateAvailable() && dismissedUpdateVer != cloudStatus.policy.latestVersionCode) {
+                AlertDialog(
+                    onDismissRequest = { if (!optDialogDownloading) dismissedUpdateVer = cloudStatus.policy.latestVersionCode },
+                    containerColor = BgElevated,
+                    title = {
+                        Text(
+                            "发现新版本 v${cloudStatus.policy.latestVersionName}",
+                            color = CyanNeon,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (cloudStatus.policy.changelog.isNotBlank()) {
+                                Text(cloudStatus.policy.changelog, color = TextPrimary, fontSize = 13.sp)
+                            } else {
+                                Text("云端已发布新版安装包，建议立即下载更新以获得最新优化。", color = TextPrimary, fontSize = 13.sp)
+                            }
+                            if (optDialogDownloading) {
+                                LinearProgressIndicator(
+                                    progress = { optDialogPct / 100f },
+                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                                    color = CyanNeon,
+                                    trackColor = CardBorder
+                                )
+                                Text("正在下载安装包... $optDialogPct%", color = CyanNeon, fontSize = 12.sp)
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            enabled = !optDialogDownloading,
+                            onClick = {
+                                optDialogDownloading = true
+                                optDialogPct = 0
+                                scope.launch {
+                                    val res = ApkUpdater.downloadAndInstall(ctx, cloudStatus.policy.updateUrl) { p -> optDialogPct = p }
+                                    optDialogDownloading = false
+                                    res.onFailure { e -> toast(e.message ?: "下载失败") }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
+                        ) {
+                            Text(if (optDialogDownloading) "下载中" else "立即更新", fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            enabled = !optDialogDownloading,
+                            onClick = { dismissedUpdateVer = cloudStatus.policy.latestVersionCode }
+                        ) {
+                            Text("稍后再说", color = TextSecondary)
+                        }
+                    }
+                )
+            }
+
             if (cloudStatus.policy.announcement.isNotBlank()) {
                 Box(
                     modifier = Modifier
@@ -711,7 +777,8 @@ private fun MainCockpitApp(
                 ) {
                     Text("公告：${cloudStatus.policy.announcement}", fontSize = 11.sp, color = AmberNeon, fontWeight = FontWeight.SemiBold)
                 }
-            } else if (cloudStatus.optionalUpdateAvailable()) {
+            }
+            if (cloudStatus.optionalUpdateAvailable()) {
                 var optDownloading by remember { mutableStateOf(false) }
                 var optPct by remember { mutableIntStateOf(0) }
                 Row(
