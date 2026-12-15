@@ -171,7 +171,7 @@ fun OP12GovernorRoot() {
         !cloudStatus.policy.maintenanceMode &&
         !cloudStatus.forceUpdateRequired() &&
         licenseInfo.valid &&
-        !licenseInfo.isExpiredAt(cloudStatus.currentNetTimeSec())
+        !licenseInfo.isExpiredAt(cloudStatus.currentNetTimeSec(), cloudStatus.policy, LicenseGuard.getMachineCode(ctx))
 
     AnimatedContent(
         targetState = when {
@@ -608,12 +608,12 @@ private fun SecurityAndNetGateScreen(
                                     val tUrl = cloudStatus.policy.telemetryUrl
                                     if (tUrl.isNotBlank()) {
                                         otaScope.launch {
-                                            val claimRes = CloudChecker.claimCard(tUrl, res.nonce, machineCode)
+                                            val claimRes = CloudChecker.claimCard(tUrl, cloudStatus.policy.telemetryAnonKey, res.nonce, machineCode)
                                             if (claimRes.isFailure) {
                                                 LicenseGuard.revokeLicense(ctx)
                                                 errorMsg = claimRes.exceptionOrNull()?.message ?: "该卡密已绑定其他设备"
                                             } else {
-                                                CloudChecker.reportActivation(tUrl, res, machineCode)
+                                                CloudChecker.reportActivation(tUrl, cloudStatus.policy.telemetryAnonKey, res, machineCode)
                                                 onActivated(res)
                                             }
                                         }
@@ -676,7 +676,7 @@ private fun MainCockpitApp(
         while (true) {
             val tUrl = cloudStatus.policy.telemetryUrl
             if (tUrl.isNotBlank()) {
-                CloudChecker.reportActivation(tUrl, licenseInfo, mc)
+                CloudChecker.reportActivation(tUrl, cloudStatus.policy.telemetryAnonKey, licenseInfo, mc)
             }
             delay(30_000L)
         }
