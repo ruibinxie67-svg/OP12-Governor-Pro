@@ -11,6 +11,9 @@ import android.provider.Settings
 import android.util.Base64
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -354,6 +357,16 @@ object CloudChecker {
     @Volatile
     private var fallbackPollCount = 0
 
+    private fun splitChannels(urls: String, keys: String): List<Pair<String, String>> {
+        val uList = urls.split('|', ',', '\n').map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }
+        val kList = keys.split('|', ',', '\n').map { it.trim() }
+        if (uList.isEmpty()) return emptyList()
+        return uList.mapIndexed { idx, u ->
+            val k = kList.getOrNull(idx)?.takeIf { it.isNotEmpty() } ?: kList.firstOrNull().orEmpty()
+            u to k
+        }
+    }
+
     private fun isUpstash(url: String): Boolean =
         url.trim().contains("upstash.io", ignoreCase = true)
 
@@ -451,9 +464,10 @@ object CloudChecker {
             LicenseGuard.saveCachedTelemetry(ctx, activeTelemUrl, activeTelemKey)
         }
 
-        val upstashPolicy = if (activeTelemUrl.isNotBlank() && activeTelemKey.isNotBlank()) {
-            fetchUpstashPolicySync(activeTelemUrl, activeTelemKey)
-        } else null
+        val channels = splitChannels(activeTelemUrl, activeTelemKey)
+        val upstashPolicy = channels.firstOrNull { isUpstash(it.first) && it.second.isNotBlank() }?.let { (u, k) ->
+            fetchUpstashPolicySync(u, k)
+        }
 
         if (githubPolicy == null && upstashPolicy == null) {
             return@withContext CloudStatus(online = false, error = lastErr)
@@ -501,9 +515,23 @@ object CloudChecker {
         nonce: String,
         machineCode: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (telemetryUrl.isBlank() || nonce.isBlank()) return@withContext Result.success(Unit)
-        val cleanBase = telemetryUrl.trim().trimEnd('/')
-        val key = telemetryAnonKey.trim()
+        val channels = splitChannels(telemetryUrl, telemetryAnonKey)
+        if (channels.isEmpty() || nonce.isBlank()) return@withContext Result.success(Unit)
+        val results = coroutineScope {
+            channels.map { (cleanBase, key) ->
+                async { claimSingleChannel(cleanBase, key, nonce, machineCode) }
+            }.awaitAll()
+        }
+        val boundErr = results.firstOrNull { it.isFailure }
+        if (boundErr != null) boundErr else Result.success(Unit)
+    }
+
+    private fun claimSingleChannel(
+        cleanBase: String,
+        key: String,
+        nonce: String,
+        machineCode: String
+    ): Result<Unit> {
         val nc = nonce.uppercase()
         val mc = machineCode.uppercase()
         var alreadyBound = false
@@ -604,7 +632,7 @@ object CloudChecker {
                 }
             }
         }
-        if (alreadyBound) Result.failure(Exception("该卡密已绑定其他设备，禁止一码多用")) else Result.success(Unit)
+        return if (alreadyBound) Result.failure(Exception("该卡密已绑定其他设备，禁止一码多用")) else Result.success(Unit)
     }
 
     suspend fun reportActivation(
@@ -613,119 +641,130 @@ object CloudChecker {
         info: LicenseInfo,
         machineCode: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
-        if (telemetryUrl.isBlank()) return@withContext Result.failure(Exception("未配置同步通道"))
-        val cleanBase = telemetryUrl.trim().trimEnd('/')
-        val key = telemetryAnonKey.trim()
-        runCatching {
-            val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-            val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
-            val androidVer = Build.VERSION.RELEASE ?: ""
-            val kernelVer = System.getProperty("os.version") ?: ""
-            val nowTs = System.currentTimeMillis() / 1000L
-            val mc = machineCode.uppercase()
-            val nc = info.nonce.uppercase()
-            val payload = JSONObject().apply {
-                put("machineCode", mc)
-                put("nonce", nc)
-                put("token", info.token)
-                put("brand", Build.MANUFACTURER)
-                put("model", model)
-                put("soc", soc)
-                put("androidVer", androidVer)
-                put("kernel", kernelVer)
-                put("appVer", BuildConfig.VERSION_NAME)
-                put("expSec", info.expSec)
-                put("tierLabel", info.tierLabel)
-                put("ts", nowTs)
+        val channels = splitChannels(telemetryUrl, telemetryAnonKey)
+        if (channels.isEmpty()) return@withContext Result.failure(Exception("未配置同步通道"))
+        val results = coroutineScope {
+            channels.map { (cleanBase, key) ->
+                async { reportSingleChannel(cleanBase, key, info, machineCode) }
+            }.awaitAll()
+        }
+        results.firstOrNull { it.isSuccess } ?: results.first()
+    }
+
+    private fun reportSingleChannel(
+        cleanBase: String,
+        key: String,
+        info: LicenseInfo,
+        machineCode: String
+    ): Result<Unit> = runCatching {
+        val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
+        val androidVer = Build.VERSION.RELEASE ?: ""
+        val kernelVer = System.getProperty("os.version") ?: ""
+        val nowTs = System.currentTimeMillis() / 1000L
+        val mc = machineCode.uppercase()
+        val nc = info.nonce.uppercase()
+        val payload = JSONObject().apply {
+            put("machineCode", mc)
+            put("nonce", nc)
+            put("token", info.token)
+            put("brand", Build.MANUFACTURER)
+            put("model", model)
+            put("soc", soc)
+            put("androidVer", androidVer)
+            put("kernel", kernelVer)
+            put("appVer", BuildConfig.VERSION_NAME)
+            put("expSec", info.expSec)
+            put("tierLabel", info.tierLabel)
+            put("ts", nowTs)
+        }
+        val gitee = giteeParse(cleanBase)
+        when {
+            gitee != null && key.isNotBlank() -> {
+                val (owner, repo) = gitee
+                val title = "DEV_$mc"
+                val qUrl = "https://gitee.com/api/v5/repos/$owner/$repo/issues?access_token=$key&state=open&per_page=20&q=$title"
+                val getConn = (URL(qUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 3500
+                    readTimeout = 3500
+                }
+                var issueNum = ""
+                if (getConn.responseCode in 200..299) {
+                    val arr = JSONArray(getConn.inputStream.bufferedReader().readText())
+                    for (i in 0 until arr.length()) {
+                        val item = arr.getJSONObject(i)
+                        if (item.optString("title") == title) {
+                            issueNum = item.optString("number")
+                            break
+                        }
+                    }
+                }
+                getConn.disconnect()
+                if (issueNum.isNotEmpty()) {
+                    val patchConn = (URL("https://gitee.com/api/v5/repos/$owner/issues/$issueNum").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "PATCH"
+                        doOutput = true
+                        connectTimeout = 3500
+                        readTimeout = 3500
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    }
+                    val body = JSONObject().apply {
+                        put("access_token", key)
+                        put("repo", repo)
+                        put("body", payload.toString())
+                    }
+                    patchConn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                    val code = patchConn.responseCode
+                    patchConn.disconnect()
+                    if (code !in 200..299) error("Gitee PATCH HTTP $code")
+                } else {
+                    val postConn = (URL("https://gitee.com/api/v5/repos/$owner/issues").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 3500
+                        readTimeout = 3500
+                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    }
+                    val body = JSONObject().apply {
+                        put("access_token", key)
+                        put("repo", repo)
+                        put("title", title)
+                        put("body", payload.toString())
+                    }
+                    postConn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                    val code = postConn.responseCode
+                    postConn.disconnect()
+                    if (code !in 200..299) error("Gitee POST HTTP $code")
+                }
             }
-            val gitee = giteeParse(cleanBase)
-            when {
-                gitee != null && key.isNotBlank() -> {
-                    val (owner, repo) = gitee
-                    val title = "DEV_$mc"
-                    val qUrl = "https://gitee.com/api/v5/repos/$owner/$repo/issues?access_token=$key&state=open&per_page=20&q=$title"
-                    val getConn = (URL(qUrl).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 3500
-                        readTimeout = 3500
-                    }
-                    var issueNum = ""
-                    if (getConn.responseCode in 200..299) {
-                        val arr = JSONArray(getConn.inputStream.bufferedReader().readText())
-                        for (i in 0 until arr.length()) {
-                            val item = arr.getJSONObject(i)
-                            if (item.optString("title") == title) {
-                                issueNum = item.optString("number")
-                                break
-                            }
-                        }
-                    }
-                    getConn.disconnect()
-                    if (issueNum.isNotEmpty()) {
-                        val patchConn = (URL("https://gitee.com/api/v5/repos/$owner/issues/$issueNum").openConnection() as HttpURLConnection).apply {
-                            requestMethod = "PATCH"
-                            doOutput = true
-                            connectTimeout = 3500
-                            readTimeout = 3500
-                            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                        }
-                        val body = JSONObject().apply {
-                            put("access_token", key)
-                            put("repo", repo)
-                            put("body", payload.toString())
-                        }
-                        patchConn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                        val code = patchConn.responseCode
-                        patchConn.disconnect()
-                        if (code !in 200..299) error("Gitee PATCH HTTP $code")
-                    } else {
-                        val postConn = (URL("https://gitee.com/api/v5/repos/$owner/issues").openConnection() as HttpURLConnection).apply {
-                            requestMethod = "POST"
-                            doOutput = true
-                            connectTimeout = 3500
-                            readTimeout = 3500
-                            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                        }
-                        val body = JSONObject().apply {
-                            put("access_token", key)
-                            put("repo", repo)
-                            put("title", title)
-                            put("body", payload.toString())
-                        }
-                        postConn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                        val code = postConn.responseCode
-                        postConn.disconnect()
-                        if (code !in 200..299) error("Gitee POST HTTP $code")
-                    }
+            isUpstash(cleanBase) && key.isNotBlank() -> {
+                val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    setRequestProperty("Authorization", "Bearer $key")
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
-                isUpstash(cleanBase) && key.isNotBlank() -> {
-                    val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        doOutput = true
-                        connectTimeout = 4000
-                        readTimeout = 4000
-                        setRequestProperty("Authorization", "Bearer $key")
-                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    }
-                    val cmd = JSONArray().apply { put("HSET"); put("op12_devices"); put(mc); put(payload.toString()) }
-                    conn.outputStream.use { it.write(cmd.toString().toByteArray(Charsets.UTF_8)) }
-                    val code = conn.responseCode
-                    conn.disconnect()
-                    if (code !in 200..299) error("Upstash HTTP $code")
+                val cmd = JSONArray().apply { put("HSET"); put("op12_devices"); put(mc); put(payload.toString()) }
+                conn.outputStream.use { it.write(cmd.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code !in 200..299) error("Upstash HTTP $code")
+            }
+            else -> {
+                val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 3500
+                    readTimeout = 3500
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
-                else -> {
-                    val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        doOutput = true
-                        connectTimeout = 3500
-                        readTimeout = 3500
-                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    }
-                    conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-                    val code = conn.responseCode
-                    conn.disconnect()
-                    if (code !in 200..299) error("HTTP $code")
-                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code !in 200..299) error("HTTP $code")
             }
         }
     }
