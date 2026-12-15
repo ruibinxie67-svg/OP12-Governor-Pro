@@ -141,15 +141,14 @@ fun OP12GovernorRoot() {
 
     LaunchedEffect(Unit) {
         launch {
-            val status = CloudChecker.syncPolicyAndTime()
+            val status = CloudChecker.syncPolicyAndTime(ctx)
             cloudStatus = status
             if (status.online) {
                 licenseInfo = LicenseGuard.inspectSavedLicense(ctx, status)
             }
-            // Silent automatic background check every 1s (sticky mirror, non-overlapping)
             while (true) {
                 delay(1_000L)
-                val next = CloudChecker.syncPolicyAndTime()
+                val next = CloudChecker.syncPolicyAndTime(ctx)
                 if (next.online) {
                     cloudStatus = next
                     val checked = LicenseGuard.inspectSavedLicense(ctx, next)
@@ -196,7 +195,7 @@ fun OP12GovernorRoot() {
                     scope.launch {
                         threatMsg = SecurityShield.detectThreat(ctx)
                         cloudStatus = CloudStatus(checking = true)
-                        val next = CloudChecker.syncPolicyAndTime()
+                        val next = CloudChecker.syncPolicyAndTime(ctx)
                         cloudStatus = next
                         if (next.online) {
                             licenseInfo = LicenseGuard.inspectSavedLicense(ctx, next)
@@ -213,7 +212,7 @@ fun OP12GovernorRoot() {
                 licenseInfo = licenseInfo,
                 onRefreshCloud = {
                     scope.launch {
-                        val next = CloudChecker.syncPolicyAndTime()
+                        val next = CloudChecker.syncPolicyAndTime(ctx)
                         cloudStatus = next
                         if (next.online) {
                             val checked = LicenseGuard.inspectSavedLicense(ctx, next)
@@ -603,15 +602,17 @@ private fun SecurityAndNetGateScreen(
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 val res = LicenseGuard.activateWithCode(ctx, licenseInput, cloudStatus)
                                 if (res.valid) {
-                                    val tUrl = cloudStatus.policy.telemetryUrl
+                                    val cached = LicenseGuard.getCachedTelemetry(ctx)
+                                    val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
+                                    val tKey = cloudStatus.policy.telemetryAnonKey.ifBlank { cached.second }
                                     if (tUrl.isNotBlank()) {
                                         otaScope.launch {
-                                            val claimRes = CloudChecker.claimCard(tUrl, cloudStatus.policy.telemetryAnonKey, res.nonce, machineCode)
+                                            val claimRes = CloudChecker.claimCard(tUrl, tKey, res.nonce, machineCode)
                                             if (claimRes.isFailure) {
                                                 LicenseGuard.revokeLicense(ctx)
                                                 errorMsg = claimRes.exceptionOrNull()?.message ?: "该卡密已绑定其他设备"
                                             } else {
-                                                CloudChecker.reportActivation(tUrl, cloudStatus.policy.telemetryAnonKey, res, machineCode)
+                                                CloudChecker.reportActivation(tUrl, tKey, res, machineCode)
                                                 onActivated(res)
                                             }
                                         }
@@ -668,21 +669,21 @@ private fun MainCockpitApp(
         }
     }
 
-    // Silent 20s online heartbeat to optional sync endpoint (2s fast retry if policy not yet loaded)
-    LaunchedEffect(licenseInfo.nonce) {
+    LaunchedEffect(licenseInfo.valid, licenseInfo.nonce, cloudStatus.policy.telemetryUrl, cloudStatus.policy.telemetryAnonKey) {
         val mc = LicenseGuard.getMachineCode(ctx)
+        val cached = LicenseGuard.getCachedTelemetry(ctx)
+        val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
+        val tKey = cloudStatus.policy.telemetryAnonKey.ifBlank { cached.second }
         while (true) {
-            val tUrl = cloudStatus.policy.telemetryUrl
-            if (tUrl.isNotBlank()) {
-                CloudChecker.reportActivation(tUrl, cloudStatus.policy.telemetryAnonKey, licenseInfo, mc)
-                delay(20_000L)
+            if (tUrl.isNotBlank() && licenseInfo.valid) {
+                CloudChecker.reportActivation(tUrl, tKey, licenseInfo, mc)
+                delay(8_000L)
             } else {
                 delay(2_000L)
             }
         }
     }
 
-    // 1-second authoritative countdown & anti-tamper watchdog
     LaunchedEffect(cloudStatus, licenseInfo) {
         while (true) {
             delay(1000L)
@@ -836,7 +837,6 @@ private fun MainCockpitApp(
                     Text(if (optDownloading) "下载中" else "一键安装", fontSize = 11.sp, color = TextBright, fontWeight = FontWeight.Bold)
                 }
             }
-
             AnimatedContent(
                 targetState = selectedTab,
                 modifier = Modifier.weight(1f),
