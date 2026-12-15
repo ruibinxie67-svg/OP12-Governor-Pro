@@ -152,12 +152,10 @@ fun OP12GovernorRoot() {
                 val next = CloudChecker.syncPolicyAndTime()
                 if (next.online) {
                     cloudStatus = next
-                    if (licenseInfo.valid) {
-                        val checked = LicenseGuard.inspectSavedLicense(ctx, next)
-                        if (!checked.valid) {
-                            expiredNotice = checked.error
-                            licenseInfo = checked
-                        }
+                    val checked = LicenseGuard.inspectSavedLicense(ctx, next)
+                    if (checked.valid != licenseInfo.valid || checked.error != licenseInfo.error || checked.expSec != licenseInfo.expSec) {
+                        expiredNotice = if (checked.valid) "" else checked.error
+                        licenseInfo = checked
                     }
                 }
             }
@@ -670,15 +668,17 @@ private fun MainCockpitApp(
         }
     }
 
-    // Silent 30s online heartbeat to optional sync endpoint
+    // Silent 20s online heartbeat to optional sync endpoint (2s fast retry if policy not yet loaded)
     LaunchedEffect(licenseInfo.nonce) {
         val mc = LicenseGuard.getMachineCode(ctx)
         while (true) {
             val tUrl = cloudStatus.policy.telemetryUrl
             if (tUrl.isNotBlank()) {
                 CloudChecker.reportActivation(tUrl, cloudStatus.policy.telemetryAnonKey, licenseInfo, mc)
+                delay(20_000L)
+            } else {
+                delay(2_000L)
             }
-            delay(30_000L)
         }
     }
 
