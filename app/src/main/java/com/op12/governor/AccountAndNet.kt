@@ -39,7 +39,8 @@ data class CloudPolicy(
     val revokedNonces: Set<String> = emptySet(),
     val updatedAt: Long = 0L,
     val telemetryUrl: String = "",
-    val updateEnabled: Boolean = true
+    val updateEnabled: Boolean = true,
+    val expOverrides: Map<String, Long> = emptyMap()
 )
 
 data class CloudStatus(
@@ -69,18 +70,26 @@ data class LicenseInfo(
     val isMachineBound: Boolean = false,
     val error: String = ""
 ) {
-    fun isExpiredAt(netTimeSec: Long): Boolean {
-        if (!valid) return true
-        if (expSec == 0L) return false
-        if (netTimeSec <= 0L) return true
-        return netTimeSec > expSec
+    fun effectiveExpSec(policy: CloudPolicy?, machineCode: String = ""): Long {
+        if (policy == null) return expSec
+        val ov = policy.expOverrides[nonce.uppercase()] ?: policy.expOverrides[machineCode.uppercase()]
+        return ov ?: expSec
     }
 
-    fun formatRemaining(netTimeSec: Long): String {
+    fun isExpiredAt(netTimeSec: Long, policy: CloudPolicy? = null, machineCode: String = ""): Boolean {
+        if (!valid) return true
+        val eff = effectiveExpSec(policy, machineCode)
+        if (eff == 0L) return false
+        if (netTimeSec <= 0L) return true
+        return netTimeSec > eff
+    }
+
+    fun formatRemaining(netTimeSec: Long, policy: CloudPolicy? = null, machineCode: String = ""): String {
         if (!valid) return "未授权"
-        if (expSec == 0L) return "永久授权 · 公网时间已锚定"
+        val eff = effectiveExpSec(policy, machineCode)
+        if (eff == 0L) return "永久授权 · 公网时间已锚定"
         if (netTimeSec <= 0L) return "等待公网授时"
-        val rem = expSec - netTimeSec
+        val rem = eff - netTimeSec
         if (rem <= 0L) return "已过期"
         val days = rem / 86400L
         val hrs = (rem % 86400L) / 3600L
@@ -335,8 +344,8 @@ object CloudChecker {
                 val url = URL("$mirror?t=${System.currentTimeMillis()}")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 3000
-                    readTimeout = 4000
+                    connectTimeout = 2000
+                    readTimeout = 3000
                     useCaches = false
                     setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
                     setRequestProperty("Pragma", "no-cache")
@@ -381,6 +390,40 @@ object CloudChecker {
             lastErr = attempt.exceptionOrNull()?.message ?: lastErr
         }
         CloudStatus(online = false, error = lastErr)
+    }
+
+    suspend fun claimCard(
+        telemetryUrl: String,
+        nonce: String,
+        machineCode: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (telemetryUrl.isBlank() || nonce.isBlank()) return@withContext Result.success(Unit)
+        runCatching {
+            val payload = JSONObject().apply {
+                put("event", "claim")
+                put("nonce", nonce.uppercase())
+                put("machineCode", machineCode.uppercase())
+                put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                put("soc", if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE)
+                put("androidVer", Build.VERSION.RELEASE ?: "")
+                put("appVer", BuildConfig.VERSION_NAME)
+                put("ts", System.currentTimeMillis() / 1000L)
+            }
+            val conn = (URL(telemetryUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 3000
+                readTimeout = 3000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText() ?: ""
+            conn.disconnect()
+            if (code == 403 || respText.contains("ALREADY_BOUND")) {
+                error("该卡密已绑定其他设备，禁止一码多用")
+            }
+        }
     }
 
     suspend fun reportActivation(
@@ -467,7 +510,16 @@ object CloudChecker {
             revokedNonces = nonces,
             updatedAt = obj.optLong("updatedAt", 0L),
             telemetryUrl = obj.optString("telemetryUrl", ""),
-            updateEnabled = obj.optBoolean("updateEnabled", true)
+            updateEnabled = obj.optBoolean("updateEnabled", true),
+            expOverrides = buildMap {
+                obj.optJSONObject("expOverrides")?.let { ov ->
+                    val keys = ov.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        put(k.trim().uppercase(), ov.optLong(k, 0L))
+                    }
+                }
+            }
         )
     }
 }
