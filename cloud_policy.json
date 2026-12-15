@@ -17,12 +17,13 @@
     "4F07574C",
     "99E6A004"
   ],
-  "updatedAt": 1797367355,
+  "updatedAt": 1797367423,
   "telemetryUrl": "https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev\/",
   "telemetryAnonKey": "gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA",
   "updateEnabled": false,
   "expOverrides": {
     "OP12-73BE-978B-B325-B7": 1797537142,
-    "5ADFF241": 1800962375
+    "5ADFF241": 1800962375,
+    "7E0758D2": 1798058567
   }
 }
