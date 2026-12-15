@@ -1,5 +1,6 @@
 package com.op12.governor
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -17,7 +18,6 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyFactory
-import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import javax.crypto.Mac
@@ -49,9 +49,9 @@ data class CloudStatus(
     val error: String = ""
 ) {
     fun currentNetTimeSec(): Long {
-        if (!online || netSyncTimeSec <= 0L) return 0L
-        val deltaSec = ((SystemClock.elapsedRealtime() - netSyncElapsedMs).coerceAtLeast(0L)) / 1000L
-        return netSyncTimeSec + deltaSec
+        if (netSyncTimeSec <= 0L || netSyncElapsedMs <= 0L) return 0L
+        val elapsedSec = ((SystemClock.elapsedRealtime() - netSyncElapsedMs) / 1000L).coerceAtLeast(0L)
+        return netSyncTimeSec + elapsedSec
     }
 
     fun forceUpdateRequired(): Boolean = online && BuildConfig.VERSION_CODE < policy.minVersionCode
@@ -60,158 +60,153 @@ data class CloudStatus(
 
 data class LicenseInfo(
     val valid: Boolean = false,
-    val permanent: Boolean = false,
-    val expiresAtSec: Long = 0L,
+    val tierLabel: String = "未授权",
     val nonce: String = "",
-    val tierLabel: String = "",
+    val expSec: Long = 0L,
+    val isMachineBound: Boolean = false,
     val error: String = ""
 ) {
-    fun isExpiredAt(nowSec: Long): Boolean {
-        if (!valid || permanent) return false
-        return nowSec <= 0L || nowSec >= expiresAtSec
+    fun isExpiredAt(netTimeSec: Long): Boolean {
+        if (!valid) return true
+        if (expSec == 0L) return false
+        if (netTimeSec <= 0L) return true
+        return netTimeSec > expSec
+    }
+
+    fun formatRemaining(netTimeSec: Long): String {
+        if (!valid) return "未授权"
+        if (expSec == 0L) return "永久授权 · 公网时间已锚定"
+        if (netTimeSec <= 0L) return "等待公网授时"
+        val rem = expSec - netTimeSec
+        if (rem <= 0L) return "已过期"
+        val days = rem / 86400L
+        val hrs = (rem % 86400L) / 3600L
+        val mins = (rem % 3600L) / 60L
+        val secs = rem % 60L
+        return if (days > 0) {
+            String.format("剩余 %d天 %02d:%02d:%02d", days, hrs, mins, secs)
+        } else if (hrs > 0) {
+            String.format("剩余 %02d:%02d:%02d", hrs, mins, secs)
+        } else {
+            String.format("剩余 %02d:%02d", mins, secs)
+        }
     }
 }
 
 object SecurityShield {
-    private val HOOK_MARKERS = listOf("frida", "xposed", "lsposed", "edxposed", "substrate", "gadget")
-
     fun detectThreat(ctx: Context): String? {
-        if ((ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-            return "检测到异常调试环境，安全保护已拦截"
-        }
         if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
-            return "检测到附加调试器，安全保护已拦截"
+            return "检测到调试器连接"
         }
-        runCatching {
-            val status = File("/proc/self/status").readText()
-            val tracerLine = status.lineSequence().firstOrNull { it.startsWith("TracerPid:") }
-            val pid = tracerLine?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
-            if (pid != 0) return "检测到进程追踪注入 (TracerPid=$pid)"
+        if ((ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            return "检测到可调试标记篡改"
         }
-        runCatching {
-            val maps = File("/proc/self/maps").readText().lowercase()
-            val hit = HOOK_MARKERS.firstOrNull { it in maps }
-            if (hit != null) return "检测到内存 Hook 框架 ($hit)"
+        val tracerPid = runCatching {
+            File("/proc/self/status").readLines()
+                .firstOrNull { it.startsWith("TracerPid:") }
+                ?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
+        }.getOrDefault(0)
+        if (tracerPid > 0) {
+            return "检测到进程被外部 Tracer($tracerPid) 附加"
+        }
+        val badHooks = listOf("frida", "gadget", "xposed", "lsposed", "substrate")
+        val hookFound = runCatching {
+            File("/proc/self/maps").bufferedReader().useLines { lines ->
+                lines.firstOrNull { line ->
+                    val low = line.lowercase()
+                    badHooks.any { low.contains(it) }
+                }
+            }
+        }.getOrNull()
+        if (hookFound != null) {
+            return "检测到 Hook 框架注入，已阻断运行"
         }
         return null
     }
 }
 
 object LicenseGuard {
-    private const val PREF_NAME = "op12_gov_vault_v4"
-    private const val KEY_LICENSE = "license_token"
+    private const val PREF_NAME = "op12_gov_license_v4"
+    private const val KEY_SIG = "ecdsa_license_token"
     private const val KEY_ONBOARDED = "onboarded_v4"
 
     private val PUB_MASK = intArrayOf(0x5A, 0x3C, 0xA7, 0x91, 0x4E, 0xC3, 0x77, 0x29)
-    private val PUB_OBF = intArrayOf(
-        0x17, 0x7A, 0xCC, 0xE6, 0x0B, 0xB4, 0x3E, 0x62, 0x31, 0x57, 0xCD, 0xFA, 0x0F, 0xAE, 0x34, 0x19,
-        0x1B, 0x7D, 0xE6, 0xC8, 0x17, 0x8A, 0x3E, 0x62, 0x31, 0x57, 0xCD, 0xFA, 0x0F, 0x82, 0x36, 0x4A,
-        0x1E, 0x7B, 0xE2, 0xC4, 0x1B, 0x99, 0x2D, 0x7E, 0x6B, 0x44, 0x96, 0xE1, 0x25, 0xAB, 0x0F, 0x6C,
-        0x02, 0x08, 0xCE, 0xBA, 0x20, 0xF3, 0x47, 0x61, 0x12, 0x49, 0x9D, 0xFF, 0x04, 0xB4, 0x0E, 0x66,
-        0x3C, 0x5A, 0xF6, 0xDC, 0x7D, 0xF6, 0x38, 0x5A, 0x36, 0x5D, 0xD2, 0xC5, 0x0F, 0x9D, 0x22, 0x7B,
-        0x11, 0x5F, 0xCE, 0xCF, 0x0F, 0x9E, 0x0E, 0x4A, 0x2D, 0x01, 0x9A
+    private val PUB_ENC = intArrayOf(
+        106, 101, 151, 130, 72, 196, 93, 175, 18, 242, 154, 147, 79, 197, 127, 3,
+        220, 116, 105, 172, 77, 194, 112, 42, 24, 60, 163, 192, 219, 117, 160, 52,
+        115, 172, 82, 96, 1, 28, 155, 50, 22, 59, 72, 143, 56, 92, 120, 115,
+        213, 18, 3, 180, 194, 229, 71, 197, 241, 7, 202, 244, 62, 143, 101, 172,
+        21, 182, 147, 185, 211, 106, 104, 239, 186, 204, 14, 184, 220, 53, 28, 210,
+        50, 133, 33, 235, 5, 31, 236, 244, 49, 107, 100
     )
 
-    private val HMAC_SECRET = "OP12#Gov!2026_ECDSA_Vault".toByteArray(Charsets.UTF_8)
-
-    private fun decodePubKeyB64(): String {
-        val out = CharArray(PUB_OBF.size)
-        for (i in PUB_OBF.indices) {
-            out[i] = (PUB_OBF[i] xor PUB_MASK[i % PUB_MASK.size]).toChar()
+    private fun decodePubKeyBytes(): ByteArray {
+        val out = ByteArray(PUB_ENC.size)
+        for (i in PUB_ENC.indices) {
+            out[i] = (PUB_ENC[i] xor PUB_MASK[i % PUB_MASK.size]).toByte()
         }
-        return String(out)
+        return out
     }
 
-    fun isOnboarded(ctx: Context): Boolean =
-        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).getBoolean(KEY_ONBOARDED, false)
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    fun isOnboarded(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_ONBOARDED, false)
 
     fun setOnboarded(ctx: Context, done: Boolean) {
-        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_ONBOARDED, done).apply()
+        prefs(ctx).edit().putBoolean(KEY_ONBOARDED, done).apply()
     }
 
+    @SuppressLint("HardwareIds")
     fun getMachineCode(ctx: Context): String {
-        val androidId = runCatching {
-            Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID)
-        }.getOrNull().orEmpty()
-        val fp = listOf(
-            androidId,
-            Build.BRAND,
-            Build.MODEL,
-            Build.DEVICE,
-            Build.BOARD,
-            Build.HARDWARE,
-            Build.FINGERPRINT
-        ).joinToString("|")
-        val sha = MessageDigest.getInstance("SHA-256").digest(fp.toByteArray(Charsets.UTF_8))
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(HMAC_SECRET, "HmacSHA256"))
-        val digest = mac.doFinal(sha)
-        val hex = digest.joinToString("") { "%02X".format(it) }.take(12)
-        val chk = "%02X".format((digest[15].toInt() and 0xFF) xor (digest[31].toInt() and 0xFF))
-        return "OP12-${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}-$chk"
+        val aid = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID) ?: "0000"
+        val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else "unknown"
+        val raw = "OP12V4|$aid|${Build.BOARD}|${Build.HARDWARE}|${Build.MODEL}|${Build.BRAND}|${Build.DEVICE}|$soc|${Build.FINGERPRINT}"
+        val mac = Mac.getInstance("HmacSHA256").apply {
+            init(SecretKeySpec("OP12-HW-GUARD-SALT-2026".toByteArray(), "HmacSHA256"))
+        }.doFinal(raw.toByteArray())
+        val hex = mac.joinToString("") { "%02X".format(it) }.take(14)
+        return "OP12-${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 14)}"
     }
 
-    fun buildDeviceApplyCode(
-        ctx: Context,
-        socModel: String,
-        gpuModel: String,
-        kernelVer: String
-    ): String {
-        val obj = JSONObject().apply {
-            put("mc", getMachineCode(ctx))
-            put("brand", Build.BRAND)
+    fun buildDeviceApplyCode(ctx: Context, socName: String = "", gpuName: String = "", kernelVer: String = ""): String {
+        val mc = getMachineCode(ctx)
+        val soc = socName.ifBlank { if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE }
+        val json = JSONObject().apply {
+            put("mc", mc)
+            put("brand", Build.MANUFACTURER)
             put("model", Build.MODEL)
+            put("device", Build.DEVICE)
             put("android", Build.VERSION.RELEASE)
-            put("soc", socModel)
-            put("gpu", gpuModel)
-            put("kernel", kernelVer.take(64))
+            put("sdk", Build.VERSION.SDK_INT)
+            put("soc", soc)
+            put("gpu", gpuName.ifBlank { "Adreno/Mali" })
+            put("kernel", kernelVer.ifBlank { System.getProperty("os.version") ?: "--" })
             put("appVer", BuildConfig.VERSION_NAME)
+            put("appCode", BuildConfig.VERSION_CODE)
         }
-        val b64 = Base64.encodeToString(
-            obj.toString().toByteArray(Charsets.UTF_8),
-            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
-        )
+        val b64 = Base64.encodeToString(json.toString().toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
         return "DEV1.$b64"
-    }
-
-    fun formatCountdown(info: LicenseInfo, nowSec: Long): String {
-        if (!info.valid) return "未激活"
-        if (info.permanent) return "永久授权 · 终身有效"
-        if (nowSec <= 0L) return "正在同步时间..."
-        val rem = info.expiresAtSec - nowSec
-        if (rem <= 0L) return "已到期"
-        val days = rem / 86400L
-        val hrs = (rem % 86400L) / 3600L
-        val mins = (rem % 3600L) / 60L
-        val secs = rem % 60L
-        return if (days > 0L) {
-            String.format("剩余 %d天 %02d:%02d:%02d", days, hrs, mins, secs)
-        } else if (hrs > 0L) {
-            String.format("剩余 %02d:%02d:%02d", hrs, mins, secs)
-        } else {
-            String.format("剩余 %02d:%02d", mins, secs)
-        }
     }
 
     fun inspectSavedLicense(ctx: Context, cloudStatus: CloudStatus): LicenseInfo {
         val netTime = cloudStatus.currentNetTimeSec()
         if (!cloudStatus.online || netTime <= 0L) {
-            return LicenseInfo(valid = false, error = "需要联网后方可校对授权")
+            return LicenseInfo(valid = false, error = "等待公网授时校验")
         }
-        val saved = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_LICENSE, "")
-            ?.trim()
-            .orEmpty()
-        if (saved.isEmpty()) {
-            return LicenseInfo(valid = false, error = "未激活")
+        val saved = prefs(ctx).getString(KEY_SIG, null) ?: return LicenseInfo(valid = false, error = "未激活")
+        val info = verifyToken(ctx, saved, netTime)
+        if (!info.valid) {
+            revokeLicense(ctx)
+            return info
         }
         val mc = getMachineCode(ctx).uppercase()
         if (mc in cloudStatus.policy.revokedMachines) {
-            return LicenseInfo(valid = false, error = "该设备已被管理员停用")
+            revokeLicense(ctx)
+            return LicenseInfo(valid = false, error = "本设备机器码已被管理员云端拉黑吊销")
         }
-        val info = verifyToken(saved, mc, netTime)
         if (info.nonce.isNotEmpty() && info.nonce.uppercase() in cloudStatus.policy.revokedNonces) {
-            return LicenseInfo(valid = false, error = "该卡密已被管理员作废")
+            revokeLicense(ctx)
+            return LicenseInfo(valid = false, error = "该卡密已被管理员云端吊销")
         }
         return info
     }
@@ -219,107 +214,88 @@ object LicenseGuard {
     fun activateWithCode(ctx: Context, licenseInput: String, cloudStatus: CloudStatus): LicenseInfo {
         val netTime = cloudStatus.currentNetTimeSec()
         if (!cloudStatus.online || netTime <= 0L) {
-            return LicenseInfo(valid = false, error = "未检测到可用网络，无法验证注册码")
+            return LicenseInfo(valid = false, error = "公网时间未同步，拒绝离线激活")
         }
         val mc = getMachineCode(ctx).uppercase()
         if (mc in cloudStatus.policy.revokedMachines) {
-            return LicenseInfo(valid = false, error = "该设备已被管理员封禁，无法激活")
+            return LicenseInfo(valid = false, error = "本设备机器码已被管理员云端拉黑")
         }
-        val clean = licenseInput.trim()
-        if (clean.isEmpty()) {
-            return LicenseInfo(valid = false, error = "请先输入或粘贴注册码")
+        val clean = licenseInput.trim().replace("\n", "").replace(" ", "")
+        if (clean.length < 20) {
+            return LicenseInfo(valid = false, error = "注册码格式无效")
         }
-        val info = verifyToken(clean, mc, netTime)
+        val info = verifyToken(ctx, clean, netTime)
+        if (!info.valid) return info
         if (info.nonce.isNotEmpty() && info.nonce.uppercase() in cloudStatus.policy.revokedNonces) {
-            return LicenseInfo(valid = false, error = "该卡密已被管理员吊销，禁止激活")
+            return LicenseInfo(valid = false, error = "该卡密已被管理员云端作废")
         }
-        if (info.valid) {
-            ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_LICENSE, clean)
-                .apply()
-        }
+        prefs(ctx).edit().putString(KEY_SIG, clean).apply()
         return info
     }
 
     fun revokeLicense(ctx: Context) {
-        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .remove(KEY_LICENSE)
-            .apply()
+        prefs(ctx).edit().remove(KEY_SIG).apply()
     }
 
-    private fun verifyToken(token: String, machineCode: String, nowNetSec: Long): LicenseInfo {
+    private fun verifyToken(ctx: Context, token: String, netTimeSec: Long): LicenseInfo {
         if (token.startsWith("V1.")) {
-            return runCatching {
-                val parts = token.split(".")
-                if (parts.size != 3) return LicenseInfo(valid = false, error = "卡密格式错误")
-                val payloadBytes = Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-                val sigBytes = Base64.decode(parts[2], Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-                if (!verifyEcdsa(payloadBytes, sigBytes)) {
-                    return LicenseInfo(valid = false, error = "卡密数字签名无效")
-                }
-                val fields = String(payloadBytes, Charsets.UTF_8).split("|")
-                if (fields.size != 3 || fields[0] != "OP12") {
-                    return LicenseInfo(valid = false, error = "卡密载荷非法")
-                }
-                val nonce = fields[1].trim()
-                val expSec = fields[2].trim().toLongOrNull()
-                    ?: return LicenseInfo(valid = false, error = "卡密时间参数损坏")
-                if (expSec == 0L) {
-                    return LicenseInfo(
-                        valid = true,
-                        permanent = true,
-                        expiresAtSec = 0L,
-                        nonce = nonce,
-                        tierLabel = "永久授权卡"
-                    )
-                }
-                if (nowNetSec >= expSec) {
-                    return LicenseInfo(valid = false, error = "该卡密已过期，请联系管理员续费")
-                }
-                LicenseInfo(
-                    valid = true,
-                    permanent = false,
-                    expiresAtSec = expSec,
-                    nonce = nonce,
-                    tierLabel = "计时授权卡"
-                )
-            }.getOrElse { LicenseInfo(valid = false, error = "卡密解析失败") }
+            val parts = token.split(".")
+            if (parts.size != 3) return LicenseInfo(error = "卡密格式错误")
+            val payloadBytes = runCatching { Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP) }.getOrNull()
+                ?: return LicenseInfo(error = "卡密载荷损坏")
+            val fields = String(payloadBytes, Charsets.UTF_8).split("|")
+            if (fields.size < 3 || fields[0] != "OP12") {
+                return LicenseInfo(error = "卡密标识无效")
+            }
+            val nonce = fields[1].trim()
+            val expSec = fields[2].toLongOrNull() ?: -1L
+            if (expSec < 0L) return LicenseInfo(error = "有效期格式错误")
+            if (expSec > 0L && netTimeSec > expSec) {
+                return LicenseInfo(error = "该注册码已过期（公网时间核验）")
+            }
+            if (!verifyRawOrDer(payloadBytes, parts[2], urlSafe = true)) {
+                return LicenseInfo(error = "ECDSA 验签失败，注册码无效")
+            }
+            val tier = if (expSec == 0L) "永久通用卡" else "限时通用卡"
+            return LicenseInfo(valid = true, tierLabel = tier, nonce = nonce, expSec = expSec, isMachineBound = false)
         }
 
-        val sigOk = runCatching {
-            val sigBytes = Base64.decode(token, Base64.DEFAULT)
-            verifyEcdsa(machineCode.toByteArray(Charsets.UTF_8), sigBytes)
-        }.getOrDefault(false)
-
-        return if (sigOk) {
-            LicenseInfo(valid = true, permanent = true, expiresAtSec = 0L, tierLabel = "一机一码永久授权")
+        val mc = getMachineCode(ctx)
+        return if (verifyRawOrDer(mc.toByteArray(Charsets.UTF_8), token, urlSafe = false)) {
+            LicenseInfo(valid = true, tierLabel = "一机一码永久授权", nonce = "", expSec = 0L, isMachineBound = true)
         } else {
-            LicenseInfo(valid = false, error = "注册码无效或与本机机器码不匹配")
+            LicenseInfo(error = "ECDSA 公钥验签失败，注册码无效")
         }
     }
 
-    private fun verifyEcdsa(data: ByteArray, rawOrDerSig: ByteArray): Boolean {
-        val pubBytes = Base64.decode(decodePubKeyB64(), Base64.DEFAULT)
-        val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(pubBytes))
-        val derSig = if (rawOrDerSig.size == 64 && rawOrDerSig[0] != 0x30.toByte()) {
-            raw64ToDer(rawOrDerSig)
-        } else {
-            rawOrDerSig
-        }
-        val verifier = Signature.getInstance("SHA256withECDSA")
-        verifier.initVerify(pubKey)
-        verifier.update(data)
-        return verifier.verify(derSig)
+    private fun verifyRawOrDer(data: ByteArray, sigB64: String, urlSafe: Boolean): Boolean {
+        return runCatching {
+            val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(decodePubKeyBytes()))
+            val flags = if (urlSafe) (Base64.URL_SAFE or Base64.NO_WRAP) else Base64.DEFAULT
+            val rawSig = Base64.decode(sigB64, flags)
+            val derSig = if (rawSig.size == 64) rawP1363ToDer(rawSig) else rawSig
+            val verifier = Signature.getInstance("SHA256withECDSA")
+            verifier.initVerify(pubKey)
+            verifier.update(data)
+            verifier.verify(derSig)
+        }.getOrElse { false }
     }
 
-    private fun raw64ToDer(raw: ByteArray): ByteArray {
+    private fun rawP1363ToDer(raw: ByteArray): ByteArray {
         val r = toAsn1Int(raw.copyOfRange(0, 32))
         val s = toAsn1Int(raw.copyOfRange(32, 64))
         val totalLen = 2 + r.size + 2 + s.size
-        return byteArrayOf(0x30.toByte(), totalLen.toByte(), 0x02.toByte(), r.size.toByte()) +
-            r + byteArrayOf(0x02.toByte(), s.size.toByte()) + s
+        val out = ByteArray(2 + totalLen)
+        var i = 0
+        out[i++] = 0x30
+        out[i++] = totalLen.toByte()
+        out[i++] = 0x02
+        out[i++] = r.size.toByte()
+        System.arraycopy(r, 0, out, i, r.size); i += r.size
+        out[i++] = 0x02
+        out[i++] = s.size.toByte()
+        System.arraycopy(s, 0, out, i, s.size)
+        return out
     }
 
     private fun toAsn1Int(src: ByteArray): ByteArray {
