@@ -7,13 +7,9 @@
   "announcement": "",
   "maintenanceMode": false,
   "maintenanceMsg": "",
-  "revokedMachines": [
-    "OP12-73BE-978B-B325-B7"
-  ],
-  "revokedNonces": [
-    "10705716"
-  ],
-  "updatedAt": 1797352741,
+  "revokedMachines": [],
+  "revokedNonces": [],
+  "updatedAt": 1797352798,
   "telemetryUrl": "https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev\/",
   "updateEnabled": false
 }
