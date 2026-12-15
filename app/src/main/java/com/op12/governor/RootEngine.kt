@@ -4,6 +4,7 @@ import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 data class ProcLoad(
@@ -62,6 +63,11 @@ data class TelemetrySnapshot(
     val battCap: Int = 0,
     val battSoh: String = "",
     val totalCpuPct: Int = 0,
+    val peakCpuPct: Int = 0,
+    val peakCpuTempC: Float = 0f,
+    val peakGpuTempC: Float = 0f,
+    val peakWatts: Float = 0f,
+    val activePreset: String = "自定义",
     val corePcts: Map<Int, Int> = emptyMap(),
     val clusters: List<CpuClusterInfo> = emptyList(),
     val gpu: GpuInfo = GpuInfo(),
@@ -92,6 +98,12 @@ object RootEngine {
     private var cachedDaemons: List<String> = emptyList()
     private var cachedBattSoh: String = ""
 
+    private var peakCpuPct: Int = 0
+    private var peakCpuTempC: Float = 0f
+    private var peakGpuTempC: Float = 0f
+    private var peakWatts: Float = 0f
+    private var activePreset: String = "原厂均衡"
+
     private val prevCpuStat = mutableMapOf<String, Pair<Long, Long>>()
     private val logs = ArrayDeque<String>(64)
 
@@ -102,6 +114,14 @@ object RootEngine {
                 .setFlags(Shell.FLAG_MOUNT_MASTER)
                 .setTimeout(8)
         )
+    }
+
+    fun resetPeaks() {
+        peakCpuPct = 0
+        peakCpuTempC = 0f
+        peakGpuTempC = 0f
+        peakWatts = 0f
+        log("已重置本轮峰值记录")
     }
 
     private fun log(msg: String) {
@@ -388,6 +408,11 @@ object RootEngine {
             }
         }
 
+        peakCpuPct = max(peakCpuPct, totalCpuPct)
+        if (cpuC in 1f..125f) peakCpuTempC = max(peakCpuTempC, cpuC)
+        if (gpuC in 1f..125f) peakGpuTempC = max(peakGpuTempC, gpuC)
+        if (watts in 0.1f..120f) peakWatts = max(peakWatts, watts)
+
         return TelemetrySnapshot(
             rootGranted = true,
             model = cachedModel,
@@ -413,6 +438,11 @@ object RootEngine {
             battCap = battCap,
             battSoh = cachedBattSoh,
             totalCpuPct = totalCpuPct,
+            peakCpuPct = peakCpuPct,
+            peakCpuTempC = peakCpuTempC,
+            peakGpuTempC = peakGpuTempC,
+            peakWatts = peakWatts,
+            activePreset = activePreset,
             corePcts = corePcts,
             clusters = cachedClusters.mapNotNull { updatedClusters[it.name] },
             gpu = gpuInfo,
@@ -446,6 +476,7 @@ object RootEngine {
 
     suspend fun applyCpuCluster(policy: String, minKhz: Long, maxKhz: Long, gov: String): String = withContext(Dispatchers.IO) {
         if (isSafeModeActive()) return@withContext "安全模式已锁定写入"
+        activePreset = "自定义"
         val p = "/sys/devices/system/cpu/cpufreq/$policy"
         val res = Shell.cmd(
             "cur_max=\$(cat $p/scaling_max_freq 2>/dev/null || echo 0); " +
@@ -463,6 +494,7 @@ object RootEngine {
 
     suspend fun applyGpu(minHz: Long, maxHz: Long, gov: String): String = withContext(Dispatchers.IO) {
         if (isSafeModeActive()) return@withContext "安全模式已锁定写入"
+        activePreset = "自定义"
         val desc = cachedGpuFreqs.sortedDescending()
         val pMin = desc.indexOf(minHz).takeIf { it >= 0 }
         val pMax = desc.indexOf(maxHz).takeIf { it >= 0 }
@@ -481,7 +513,7 @@ object RootEngine {
         if (pMax != null) cmds.add("[ -w $kgsl/max_pwrlevel ] && printf '%s' $pMax > $kgsl/max_pwrlevel 2>/dev/null || true")
         if (pMin != null) cmds.add("[ -w $kgsl/min_pwrlevel ] && printf '%s' $pMin > $kgsl/min_pwrlevel 2>/dev/null || true")
         val res = Shell.cmd(*cmds.toTypedArray()).exec()
-        val msg = if (res.isSuccess) "GPU 三通道已写入 (${minHz / 1_000_000}-${maxHz / 1_000_000} MHz)" else "GPU 写入失败"
+        val msg = if (res.isSuccess) "GPU 三通道已写入 (${minHz / 1_000_000}-${maxHz / 1_000_000} MHz · $gov)" else "GPU 写入失败"
         log(msg)
         msg
     }
@@ -509,8 +541,39 @@ object RootEngine {
                 }
             }
         }
-        log("已切换场景预设: $mode")
-        "场景预设已生效"
+        if (cachedGpuSupported && cachedGpuFreqs.isNotEmpty()) {
+            val gMin = cachedGpuFreqs.first()
+            val gMid = cachedGpuFreqs[(cachedGpuFreqs.size * 0.45f).toInt().coerceIn(0, cachedGpuFreqs.lastIndex)]
+            val gEco = cachedGpuFreqs[(cachedGpuFreqs.size * 0.65f).toInt().coerceIn(0, cachedGpuFreqs.lastIndex)]
+            val gMax = cachedGpuFreqs.last()
+            val gDefGov = cachedGpuGovs.firstOrNull { it.contains("adreno") } ?: cachedGpuGovs.firstOrNull() ?: "msm-adreno-tz"
+            when (mode) {
+                "eco" -> applyGpu(gMin, gEco, gDefGov)
+                "balance" -> applyGpu(gMin, gMax, gDefGov)
+                "performance" -> applyGpu(gMid, gMax, gDefGov)
+                "lock_max" -> applyGpu(gMax, gMax, if ("performance" in cachedGpuGovs) "performance" else gDefGov)
+            }
+        }
+        when (mode) {
+            "eco" -> {
+                setRateLimitUs(4000); setUclampMin(0); setIoReadAhead(128)
+                activePreset = "极客省电"
+            }
+            "balance" -> {
+                setRateLimitUs(1000); setUclampMin(0); setIoReadAhead(512)
+                activePreset = "日常均衡"
+            }
+            "performance" -> {
+                setRateLimitUs(500); setUclampMin(25); setIoReadAhead(1024)
+                activePreset = "性能释放"
+            }
+            "lock_max" -> {
+                setRateLimitUs(500); setUclampMin(45); setIoReadAhead(1024)
+                activePreset = "全核锁满"
+            }
+        }
+        log("全栈场景预设已切换: $activePreset")
+        "全栈预设「$activePreset」已生效"
     }
 
     suspend fun setRateLimitUs(us: Int): String = withContext(Dispatchers.IO) {
@@ -552,10 +615,12 @@ object RootEngine {
         if (enable) {
             restoreStock()
             Shell.cmd("touch $SAFE_FLAG").exec()
+            activePreset = "安全模式"
             log("安全模式已开启（已还原出厂并锁定写入）")
             "安全模式已开启"
         } else {
             Shell.cmd("rm -f $SAFE_FLAG").exec()
+            activePreset = "原厂均衡"
             log("安全模式已关闭")
             "安全模式已关闭"
         }
@@ -580,6 +645,7 @@ object RootEngine {
                 "[ -n \"\${io_ra:-}\" ] && printf '%s' \"\$io_ra\" > /sys/block/sda/queue/read_ahead_kb 2>/dev/null || true; " +
             "fi"
         ).exec()
+        activePreset = "原厂均衡"
         log("已恢复出厂默认设置")
         "已恢复出厂默认设置"
     }
