@@ -309,7 +309,7 @@ fun HeroCockpitCard(snapshot: TelemetrySnapshot) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MiniStatPill(
                         modifier = Modifier.weight(1f),
-                        label = "Adreno 750",
+                        label = snapshot.gpuModel.ifEmpty { "GPU" },
                         value = if (snapshot.gpu.curHz > 0L) "${snapshot.gpu.curHz / 1_000_000L}M" else "--M",
                         color = AmberNeon
                     )
@@ -341,7 +341,7 @@ private fun MiniStatPill(modifier: Modifier = Modifier, label: String, value: St
             .border(1.dp, color.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
             .padding(horizontal = 9.dp, vertical = 7.dp)
     ) {
-        Text(label, fontSize = 10.sp, color = TextDim, maxLines = 1)
+        Text(label, fontSize = 10.sp, color = TextDim, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(value, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, color = TextBright, maxLines = 1)
     }
 }
@@ -537,25 +537,44 @@ fun SpectrumWaveCanvas(
 fun WaferTopologyCard(snapshot: TelemetrySnapshot) {
     GlassCard {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("骁龙 8 Gen 3 晶圆拓扑矩阵", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-            Text("1+2+3+2 物理架构", fontSize = 11.sp, color = CyanNeon)
+            Text(
+                "${snapshot.socModel.ifEmpty { "SoC" }} 晶圆拓扑矩阵",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextBright,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                snapshot.topologyLabel.ifEmpty { "${snapshot.clusters.sumOf { it.cpus.size }} 核心" },
+                fontSize = 11.sp,
+                color = CyanNeon
+            )
         }
         Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CoreRingTile(Modifier.weight(1.2f), 7, "Prime 超大核", snapshot.corePcts[7] ?: 0, AmberNeon)
-            CoreRingTile(Modifier.weight(1f), 5, "性能 B", snapshot.corePcts[5] ?: 0, MintNeon)
-            CoreRingTile(Modifier.weight(1f), 6, "性能 B", snapshot.corePcts[6] ?: 0, MintNeon)
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CoreRingTile(Modifier.weight(1f), 2, "性能 A", snapshot.corePcts[2] ?: 0, VioletNeon)
-            CoreRingTile(Modifier.weight(1f), 3, "性能 A", snapshot.corePcts[3] ?: 0, VioletNeon)
-            CoreRingTile(Modifier.weight(1f), 4, "性能 A", snapshot.corePcts[4] ?: 0, VioletNeon)
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CoreRingTile(Modifier.weight(1f), 0, "能效小核", snapshot.corePcts[0] ?: 0, CyanNeon)
-            CoreRingTile(Modifier.weight(1f), 1, "能效小核", snapshot.corePcts[1] ?: 0, CyanNeon)
+        val revClusters = snapshot.clusters.reversed()
+        revClusters.forEachIndexed { rIdx, cluster ->
+            val origIdx = snapshot.clusters.lastIndex - rIdx
+            val col = ClusterPalette[origIdx.coerceAtLeast(0) % ClusterPalette.size]
+            val chunks = cluster.cpus.chunked(4)
+            chunks.forEachIndexed { cIdx, rowCpus ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rowCpus.forEach { cpuId ->
+                        CoreRingTile(
+                            modifier = Modifier.weight(1f),
+                            coreId = cpuId,
+                            tag = cluster.label,
+                            pct = snapshot.corePcts[cpuId] ?: 0,
+                            color = col
+                        )
+                    }
+                }
+                if (cIdx < chunks.lastIndex || rIdx < revClusters.lastIndex) {
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
         }
     }
 }
@@ -585,7 +604,7 @@ private fun CoreRingTile(modifier: Modifier, coreId: Int, tag: String, pct: Int,
         Spacer(Modifier.width(7.dp))
         Column {
             Text("$pct%", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, color = TextBright)
-            Text(tag, fontSize = 9.5.sp, color = TextDim, maxLines = 1)
+            Text(tag, fontSize = 9.5.sp, color = TextDim, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -656,7 +675,7 @@ fun OnboardingOverlay(onFinish: () -> Unit) {
 
     val pages = listOf(
         Triple(Icons.Rounded.Bolt, "原生长驻 Root 引擎", "单条长驻管道直连内核，毫秒级响应，120Hz 丝滑零卡顿，新增内存、ZRAM 与 Top 进程实时追踪。"),
-        Triple(Icons.Rounded.Tune, "一加 12 全栈硬件调度", "专为骁龙 8 Gen 3 四簇拓扑、Adreno 750 三通道调频、UAG/WALT 延迟、TCP BBR 与 UFS 闪存优化打造。"),
+        Triple(Icons.Rounded.Tune, "全栈硬件调度引擎", "自动适配当前设备多簇拓扑、GPU 三通道调频、UAG/WALT 延迟、TCP BBR 与 UFS 闪存预读。"),
         Triple(Icons.Rounded.VerifiedUser, "公网授时与云端护航", "ECDSA-P256 非对称验签叠加公网服务器授时，防改系统时间破解，支持云端吊销拉黑与强制更新。")
     )
 
