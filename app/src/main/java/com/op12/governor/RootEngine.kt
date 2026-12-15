@@ -6,6 +6,12 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+data class ProcLoad(
+    val pid: String,
+    val cpuPct: String,
+    val name: String
+)
+
 data class CpuClusterInfo(
     val name: String,
     val label: String,
@@ -36,10 +42,17 @@ data class TelemetrySnapshot(
     val model: String = "OnePlus 12",
     val androidVer: String = "17",
     val selinux: String = "Enforcing",
+    val kernelVer: String = "",
+    val uptimeStr: String = "--",
+    val tcpCc: String = "--",
     val daemons: List<String> = emptyList(),
     val safeMode: Boolean = false,
     val load1m: String = "0.00",
     val memPct: Int = 0,
+    val memUsedMb: Int = 0,
+    val memTotalMb: Int = 0,
+    val swapUsedMb: Int = 0,
+    val swapTotalMb: Int = 0,
     val cpuTempC: Float = 0f,
     val gpuTempC: Float = 0f,
     val battTempC: Float = 0f,
@@ -52,6 +65,7 @@ data class TelemetrySnapshot(
     val corePcts: Map<Int, Int> = emptyMap(),
     val clusters: List<CpuClusterInfo> = emptyList(),
     val gpu: GpuInfo = GpuInfo(),
+    val topProcs: List<ProcLoad> = emptyList(),
     val rateLimitUs: String = "--",
     val uclampMinPct: String = "--",
     val ioReadAheadKb: String = "--"
@@ -74,6 +88,7 @@ object RootEngine {
     private var cachedModel: String = "OnePlus 12"
     private var cachedAndroid: String = "17"
     private var cachedSelinux: String = "-"
+    private var cachedKernelVer: String = ""
     private var cachedDaemons: List<String> = emptyList()
     private var cachedBattSoh: String = ""
 
@@ -121,15 +136,16 @@ object RootEngine {
             "getprop ro.build.version.release",
             "getenforce 2>/dev/null || echo unknown",
             "ps -A -o NAME 2>/dev/null | grep -E 'horae|oplus_perf|thermal' | sort -u | tr '\\n' ','",
-            "cat /sys/class/oplus_chg/battery/battery_soh 2>/dev/null || echo ''"
+            "cat /sys/class/oplus_chg/battery/battery_soh 2>/dev/null || echo ''",
+            "uname -r 2>/dev/null || echo ''"
         )
         cachedModel = metaOut.getOrNull(0)?.trim().takeUnless { it.isNullOrEmpty() } ?: "OnePlus 12"
         cachedAndroid = metaOut.getOrNull(1)?.trim().takeUnless { it.isNullOrEmpty() } ?: "17"
         cachedSelinux = metaOut.getOrNull(2)?.trim().takeUnless { it.isNullOrEmpty() } ?: "-"
         cachedDaemons = metaOut.getOrNull(3)?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
         cachedBattSoh = metaOut.getOrNull(4)?.trim() ?: ""
+        cachedKernelVer = metaOut.getOrNull(5)?.trim()?.substringBefore("-") ?: ""
 
-        // Discover thermal zone paths ONCE (prevents thermal bus storm)
         val tzOut = runCmd(
             "for z in /sys/class/thermal/thermal_zone*; do " +
                 "[ -r \"\$z/type\" ] && printf '%s|%s\\n' \"\$z/temp\" \"\$(cat \"\$z/type\" 2>/dev/null)\"; " +
@@ -149,7 +165,6 @@ object RootEngine {
             }
         }
 
-        // Discover CPU policy topology ONCE
         val polOut = runCmd(
             "for p in /sys/devices/system/cpu/cpufreq/policy*; do " +
                 "[ -d \"\$p\" ] || continue; " +
@@ -187,7 +202,6 @@ object RootEngine {
         }
         cachedClusters = clusters
 
-        // Discover GPU ONCE
         val gpuOut = runCmd(
             "if [ -d /sys/class/kgsl/kgsl-3d0/devfreq ]; then " +
                 "printf '1|%s|%s\\n' " +
@@ -203,7 +217,7 @@ object RootEngine {
         }
 
         ensureStockBackup()
-        log("拓扑发现完成: ${clusters.size} 簇 CPU, GPU=${cachedGpuSupported}")
+        log("拓扑发现完成: ${clusters.size} 簇 CPU, 内核=${cachedKernelVer}, GPU=${cachedGpuSupported}")
         return@withContext pollTelemetryInternal()
     }
 
@@ -220,7 +234,9 @@ object RootEngine {
         val batch = buildString {
             append("[ -f $SAFE_FLAG ] && echo SAFE=1 || echo SAFE=0;")
             append("read l1 _ < /proc/loadavg 2>/dev/null; echo LOAD=\$l1;")
-            append("head -n 3 /proc/meminfo 2>/dev/null | tr '\\n' ';'; echo '';")
+            append("read up _ < /proc/uptime 2>/dev/null; echo UP=\$up;")
+            append("echo TCP=\$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo '--');")
+            append("grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null | tr '\\n' ';'; echo '';")
             append("echo TEMPS=\$(cat $cpuTPath 2>/dev/null || echo 0),\$(cat $gpuTPath 2>/dev/null || echo 0),\$(cat $battTPath 2>/dev/null || echo 0);")
             append("echo BATT=\$(cat /sys/class/power_supply/battery/current_now 2>/dev/null || echo 0),\$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null || echo 0),\$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo 0);")
             append("echo RL=\$(cat /sys/devices/system/cpu/cpufreq/policy0/uag/down_rate_limit_us /sys/devices/system/cpu/cpufreq/policy0/walt/down_rate_limit_us /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null | head -n 1);")
@@ -233,13 +249,20 @@ object RootEngine {
                 val p = "/sys/devices/system/cpu/cpufreq/${c.name}"
                 append("echo POL=${c.name},\$(cat $p/scaling_cur_freq 2>/dev/null || echo 0),\$(cat $p/scaling_min_freq 2>/dev/null || echo 0),\$(cat $p/scaling_max_freq 2>/dev/null || echo 0),\$(cat $p/scaling_governor 2>/dev/null);")
             }
+            append("ps -A -o PID,PCPU,NAME 2>/dev/null | sort -k2 -nr | head -n 5 | awk '{print \"PROC=\"\$1\"|\"\$2\"|\"\$3}';")
             append("head -n 10 /proc/stat 2>/dev/null")
         }
 
         val lines = runCmd(batch)
         var safeMode = false
         var load1m = "0.00"
+        var uptimeStr = "--"
+        var tcpCc = "--"
         var memPct = 0
+        var memUsedMb = 0
+        var memTotalMb = 0
+        var swapUsedMb = 0
+        var swapTotalMb = 0
         var cpuC = 0f
         var gpuC = 0f
         var battC = 0f
@@ -252,6 +275,7 @@ object RootEngine {
         var ioRa = "--"
         var totalCpuPct = 0
         val corePcts = mutableMapOf<Int, Int>()
+        val topProcs = mutableListOf<ProcLoad>()
         val updatedClusters = cachedClusters.associateBy { it.name }.toMutableMap()
         var gpuInfo = GpuInfo(supported = cachedGpuSupported, availFreqsHz = cachedGpuFreqs, availGovs = cachedGpuGovs)
 
@@ -259,10 +283,27 @@ object RootEngine {
             when {
                 raw.startsWith("SAFE=") -> safeMode = raw.substringAfter("SAFE=") == "1"
                 raw.startsWith("LOAD=") -> load1m = raw.substringAfter("LOAD=").trim()
+                raw.startsWith("UP=") -> {
+                    val secs = raw.substringAfter("UP=").trim().toDoubleOrNull()?.toLong() ?: 0L
+                    val h = secs / 3600L
+                    val m = (secs % 3600L) / 60L
+                    uptimeStr = "${h}h ${m}m"
+                }
+                raw.startsWith("TCP=") -> tcpCc = raw.substringAfter("TCP=").trim().ifEmpty { "--" }
                 raw.contains("MemTotal:") -> {
                     val tot = Regex("MemTotal:\\s*(\\d+)").find(raw)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                     val avail = Regex("MemAvailable:\\s*(\\d+)").find(raw)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                    if (tot > 0) memPct = (((tot - avail) * 100L) / tot).toInt().coerceIn(0, 100)
+                    val swapT = Regex("SwapTotal:\\s*(\\d+)").find(raw)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                    val swapF = Regex("SwapFree:\\s*(\\d+)").find(raw)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                    if (tot > 0) {
+                        memPct = (((tot - avail) * 100L) / tot).toInt().coerceIn(0, 100)
+                        memTotalMb = (tot / 1024L).toInt()
+                        memUsedMb = ((tot - avail) / 1024L).toInt()
+                    }
+                    if (swapT > 0) {
+                        swapTotalMb = (swapT / 1024L).toInt()
+                        swapUsedMb = ((swapT - swapF) / 1024L).toInt()
+                    }
                 }
                 raw.startsWith("TEMPS=") -> {
                     val t = raw.substringAfter("TEMPS=").split(",")
@@ -286,6 +327,12 @@ object RootEngine {
                 raw.startsWith("RL=") -> rl = raw.substringAfter("RL=").trim().ifEmpty { "--" }
                 raw.startsWith("UC=") -> uc = raw.substringAfter("UC=").trim().ifEmpty { "--" }
                 raw.startsWith("IO=") -> ioRa = raw.substringAfter("IO=").trim().ifEmpty { "--" }
+                raw.startsWith("PROC=") -> {
+                    val p = raw.substringAfter("PROC=").split("|")
+                    if (p.size >= 3 && p[0] != "PID" && p[2].isNotBlank()) {
+                        topProcs.add(ProcLoad(pid = p[0], cpuPct = p[1], name = p[2]))
+                    }
+                }
                 raw.startsWith("GPU=") -> {
                     val g = raw.substringAfter("GPU=").split(",")
                     val busyParts = g.getOrNull(4)?.trim()?.split(Regex("\\s+")) ?: emptyList()
@@ -346,10 +393,17 @@ object RootEngine {
             model = cachedModel,
             androidVer = cachedAndroid,
             selinux = cachedSelinux,
+            kernelVer = cachedKernelVer,
+            uptimeStr = uptimeStr,
+            tcpCc = tcpCc,
             daemons = cachedDaemons,
             safeMode = safeMode,
             load1m = load1m,
             memPct = memPct,
+            memUsedMb = memUsedMb,
+            memTotalMb = memTotalMb,
+            swapUsedMb = swapUsedMb,
+            swapTotalMb = swapTotalMb,
             cpuTempC = cpuC,
             gpuTempC = gpuC,
             battTempC = battC,
@@ -362,6 +416,7 @@ object RootEngine {
             corePcts = corePcts,
             clusters = cachedClusters.mapNotNull { updatedClusters[it.name] },
             gpu = gpuInfo,
+            topProcs = topProcs,
             rateLimitUs = rl,
             uclampMinPct = uc,
             ioReadAheadKb = ioRa
@@ -483,6 +538,14 @@ object RootEngine {
         Shell.cmd("printf '%s' $kb > /sys/block/sda/queue/read_ahead_kb 2>/dev/null").exec()
         log("UFS 闪存预读已设为 $kb KB")
         "闪存预读已设为 $kb KB"
+    }
+
+    suspend fun setTcpCongestion(algo: String): String = withContext(Dispatchers.IO) {
+        if (isSafeModeActive()) return@withContext "安全模式已锁定写入"
+        val res = Shell.cmd("printf '%s' '$algo' > /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null").exec()
+        val msg = if (res.isSuccess) "TCP 拥塞算法已切为 $algo" else "内核不支持 $algo"
+        log(msg)
+        msg
     }
 
     suspend fun setSafeMode(enable: Boolean): String = withContext(Dispatchers.IO) {
