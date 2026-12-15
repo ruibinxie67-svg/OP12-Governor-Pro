@@ -1,9 +1,12 @@
-name: Build Signed OP12 Governor APK
+name: Build & Release OP12 Governor APK
 
 on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -43,10 +46,22 @@ jobs:
         run: |
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$APKSIGNER" verify --verbose app/build/outputs/apk/release/app-release.apk
+          cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/OP12-Governor-Pro.apk
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: OP12-Governor-Pro-APK
-          path: app/build/outputs/apk/release/app-release.apk
+          path: app/build/outputs/apk/release/OP12-Governor-Pro.apk
           if-no-files-found: error
+
+      - name: Publish Zero-Server OTA Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: OP12 Governor Pro Latest
+          body: "自动构建签名版 APK（支持应用内直接下载更新）"
+          files: app/build/outputs/apk/release/OP12-Governor-Pro.apk
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
