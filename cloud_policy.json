@@ -7,7 +7,9 @@
   "announcement": "",
   "maintenanceMode": false,
   "maintenanceMsg": "",
-  "revokedMachines": [],
+  "revokedMachines": [
+    "OP12-73BE-978B-B325-B7"
+  ],
   "revokedNonces": [
     "BBCA95AD",
     "D7598321",
@@ -17,7 +19,7 @@
     "D09D482E",
     "443668C8"
   ],
-  "updatedAt": 1797370112,
+  "updatedAt": 1797370133,
   "telemetryUrl": "https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev\/",
   "telemetryAnonKey": "gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA",
   "updateEnabled": false,
