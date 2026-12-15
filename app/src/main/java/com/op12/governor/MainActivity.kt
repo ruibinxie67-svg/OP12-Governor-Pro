@@ -146,6 +146,7 @@ fun OP12GovernorRoot() {
             if (status.online) {
                 licenseInfo = LicenseGuard.inspectSavedLicense(ctx, status)
             }
+            // Silent automatic background check every 1s (sticky mirror, non-overlapping)
             while (true) {
                 delay(1_000L)
                 val next = CloudChecker.syncPolicyAndTime(ctx)
@@ -669,6 +670,7 @@ private fun MainCockpitApp(
         }
     }
 
+    // Real-time 8s online heartbeat to Upstash/Gitee sync endpoint (restarts immediately when telemetryUrl updates)
     LaunchedEffect(licenseInfo.valid, licenseInfo.nonce, cloudStatus.policy.telemetryUrl, cloudStatus.policy.telemetryAnonKey) {
         val mc = LicenseGuard.getMachineCode(ctx)
         val cached = LicenseGuard.getCachedTelemetry(ctx)
@@ -684,6 +686,7 @@ private fun MainCockpitApp(
         }
     }
 
+    // 1-second authoritative countdown & anti-tamper watchdog
     LaunchedEffect(cloudStatus, licenseInfo) {
         while (true) {
             delay(1000L)
@@ -837,6 +840,7 @@ private fun MainCockpitApp(
                     Text(if (optDownloading) "下载中" else "一键安装", fontSize = 11.sp, color = TextBright, fontWeight = FontWeight.Bold)
                 }
             }
+
             AnimatedContent(
                 targetState = selectedTab,
                 modifier = Modifier.weight(1f),
