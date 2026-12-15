@@ -1,7 +1,9 @@
 package com.op12.governor
 
-import android.graphics.Color as AndroidColor
 import android.app.Activity
+import android.content.Intent
+import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -49,6 +51,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -71,6 +74,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,8 +82,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -91,7 +95,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -130,16 +133,28 @@ fun OP12GovernorRoot() {
     val scope = rememberCoroutineScope()
     var showSplash by remember { mutableStateOf(true) }
     var showOnboarding by remember { mutableStateOf(!LicenseGuard.isOnboarded(ctx)) }
-    var licensed by remember { mutableStateOf(LicenseGuard.isLicensed(ctx)) }
     var cloudStatus by remember { mutableStateOf(CloudStatus(checking = true)) }
+    var licenseInfo by remember { mutableStateOf(LicenseInfo()) }
+    var threatMsg by remember { mutableStateOf(SecurityShield.detectThreat(ctx)) }
+    var expiredNotice by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
-        launch { cloudStatus = CloudChecker.fetchRepoStatus() }
+        launch {
+            val status = CloudChecker.syncPolicyAndTime()
+            cloudStatus = status
+            if (status.online) {
+                licenseInfo = LicenseGuard.inspectSavedLicense(ctx, status)
+            }
+        }
         delay(850)
         showSplash = false
     }
 
-    val gateReady = !LicenseGuard.isDebuggerAttached() && cloudStatus.online && licensed
+    val gateReady = threatMsg == null &&
+        cloudStatus.online &&
+        !cloudStatus.forceUpdateRequired() &&
+        licenseInfo.valid &&
+        !licenseInfo.isExpiredAt(cloudStatus.currentNetTimeSec())
 
     AnimatedContent(
         targetState = when {
@@ -159,21 +174,46 @@ fun OP12GovernorRoot() {
             }
             2 -> SecurityAndNetGateScreen(
                 cloudStatus = cloudStatus,
-                licensed = licensed,
+                licenseInfo = licenseInfo,
+                threatMsg = threatMsg,
+                initialNotice = expiredNotice,
                 onRetryNet = {
                     scope.launch {
+                        threatMsg = SecurityShield.detectThreat(ctx)
                         cloudStatus = CloudStatus(checking = true)
-                        cloudStatus = CloudChecker.fetchRepoStatus()
+                        val next = CloudChecker.syncPolicyAndTime()
+                        cloudStatus = next
+                        if (next.online) {
+                            licenseInfo = LicenseGuard.inspectSavedLicense(ctx, next)
+                        }
                     }
                 },
-                onActivated = { licensed = true }
+                onActivated = { info ->
+                    expiredNotice = ""
+                    licenseInfo = info
+                }
             )
             else -> MainCockpitApp(
                 cloudStatus = cloudStatus,
+                licenseInfo = licenseInfo,
+                onRefreshCloud = {
+                    scope.launch {
+                        val next = CloudChecker.syncPolicyAndTime()
+                        cloudStatus = next
+                        if (next.online) {
+                            val checked = LicenseGuard.inspectSavedLicense(ctx, next)
+                            licenseInfo = checked
+                            if (!checked.valid) {
+                                expiredNotice = checked.error
+                            }
+                        }
+                    }
+                },
                 onReplayOnboarding = { showOnboarding = true },
-                onRevokeLicense = {
+                onLicenseInvalidated = { msg ->
                     LicenseGuard.revokeLicense(ctx)
-                    licensed = false
+                    licenseInfo = LicenseInfo(valid = false, error = msg)
+                    expiredNotice = msg
                 }
             )
         }
@@ -205,7 +245,7 @@ private fun SplashStage() {
             Spacer(Modifier.height(18.dp))
             Text("OP12 Governor Pro", fontSize = 24.sp, fontWeight = FontWeight.Black, color = TextBright)
             Spacer(Modifier.height(6.dp))
-            Text("ECDSA Hardware Guard · v3.2", fontSize = 12.5.sp, color = CyanNeon)
+            Text("Cloud Guard · v${BuildConfig.VERSION_NAME}", fontSize = 12.5.sp, color = CyanNeon)
         }
     }
 }
@@ -213,9 +253,11 @@ private fun SplashStage() {
 @Composable
 private fun SecurityAndNetGateScreen(
     cloudStatus: CloudStatus,
-    licensed: Boolean,
+    licenseInfo: LicenseInfo,
+    threatMsg: String?,
+    initialNotice: String,
     onRetryNet: () -> Unit,
-    onActivated: () -> Unit
+    onActivated: (LicenseInfo) -> Unit
 ) {
     val ctx = LocalContext.current
     val activity = ctx as? Activity
@@ -223,14 +265,22 @@ private fun SecurityAndNetGateScreen(
     val haptic = LocalHapticFeedback.current
     val machineCode = remember { LicenseGuard.getMachineCode(ctx) }
     var licenseInput by remember { mutableStateOf("") }
-    var errorMsg by remember { mutableStateOf("") }
-    val debugger = LicenseGuard.isDebuggerAttached()
+    var errorMsg by remember(initialNotice, licenseInfo.error) {
+        mutableStateOf(
+            when {
+                initialNotice.isNotEmpty() -> initialNotice
+                licenseInfo.error.isNotEmpty() && licenseInfo.error != "未激活" -> licenseInfo.error
+                else -> ""
+            }
+        )
+    }
+
+    val needUpdate = cloudStatus.forceUpdateRequired()
+    val countdownActive = threatMsg == null && cloudStatus.online && !needUpdate && !licenseInfo.valid
 
     var secondsLeft by remember { mutableIntStateOf(10) }
     val pulseScale = remember { Animatable(0.3f) }
     val pulseAlpha = remember { Animatable(0f) }
-
-    val countdownActive = !debugger && cloudStatus.online && !licensed
 
     LaunchedEffect(countdownActive) {
         if (countdownActive) {
@@ -251,12 +301,8 @@ private fun SecurityAndNetGateScreen(
         if (countdownActive && secondsLeft in 1..3) {
             pulseScale.snapTo(0.28f)
             pulseAlpha.snapTo(0.92f)
-            launch {
-                pulseScale.animateTo(2.75f, animationSpec = tween(880, easing = FastOutSlowInEasing))
-            }
-            launch {
-                pulseAlpha.animateTo(0.04f, animationSpec = tween(880, easing = FastOutSlowInEasing))
-            }
+            launch { pulseScale.animateTo(2.75f, animationSpec = tween(880, easing = FastOutSlowInEasing)) }
+            launch { pulseAlpha.animateTo(0.04f, animationSpec = tween(880, easing = FastOutSlowInEasing)) }
         }
     }
 
@@ -274,7 +320,6 @@ private fun SecurityAndNetGateScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         AuroraLiquidBackground()
 
-        // Fullscreen 3-2-1 Shockwave Expanding Countdown Overlay
         if (countdownActive && secondsLeft in 1..3) {
             Box(
                 modifier = Modifier
@@ -303,7 +348,7 @@ private fun SecurityAndNetGateScreen(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            GlassCard(glowAccent = if (countdownActive) cdColor else if (cloudStatus.online) CyanNeon else RoseNeon) {
+            GlassCard(glowAccent = if (countdownActive) cdColor else if (cloudStatus.online && !needUpdate) CyanNeon else RoseNeon) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -314,20 +359,24 @@ private fun SecurityAndNetGateScreen(
                             modifier = Modifier
                                 .size(44.dp)
                                 .clip(CircleShape)
-                                .background((if (countdownActive) cdColor else if (cloudStatus.online) CyanNeon else RoseNeon).copy(alpha = 0.2f))
-                                .border(1.dp, (if (countdownActive) cdColor else if (cloudStatus.online) CyanNeon else RoseNeon).copy(alpha = 0.55f), CircleShape),
+                                .background((if (countdownActive) cdColor else if (cloudStatus.online && !needUpdate) CyanNeon else RoseNeon).copy(alpha = 0.2f))
+                                .border(1.dp, (if (countdownActive) cdColor else if (cloudStatus.online && !needUpdate) CyanNeon else RoseNeon).copy(alpha = 0.55f), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                if (debugger || !cloudStatus.online) Icons.Rounded.CloudOff else Icons.Rounded.Lock,
+                                when {
+                                    needUpdate -> Icons.Rounded.SystemUpdate
+                                    threatMsg != null || !cloudStatus.online -> Icons.Rounded.CloudOff
+                                    else -> Icons.Rounded.Lock
+                                },
                                 contentDescription = null,
                                 tint = TextBright
                             )
                         }
                         Spacer(Modifier.width(12.dp))
                         Column {
-                            Text("安全准入与卡密授权", fontSize = 16.5.sp, fontWeight = FontWeight.Black, color = TextBright)
-                            Text("ECDSA-P256 验签 · 强制联网校验", fontSize = 11.sp, color = TextDim)
+                            Text("安全准入与公网授时", fontSize = 16.5.sp, fontWeight = FontWeight.Black, color = TextBright)
+                            Text("ECDSA-P256 验签 · 防改时防注入", fontSize = 11.sp, color = TextDim)
                         }
                     }
                     if (countdownActive) {
@@ -355,106 +404,136 @@ private fun SecurityAndNetGateScreen(
 
                 Spacer(Modifier.height(14.dp))
 
-                if (debugger) {
-                    Text(
-                        "检测到调试器挂载，已阻断进入以保护核心调频逻辑。",
-                        fontSize = 13.sp,
-                        color = RoseNeon,
-                        fontWeight = FontWeight.Bold
-                    )
-                } else if (cloudStatus.checking) {
-                    Text("正在校验实时网络连通性，请稍候...", fontSize = 13.sp, color = CyanNeon)
-                } else if (!cloudStatus.online) {
-                    Text("未检测到可用网络连接", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = RoseNeon)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "本软件已开启无网络禁止进入保护（${cloudStatus.error}）。请开启 Wi-Fi 或移动数据后重试。",
-                        fontSize = 12.sp,
-                        color = TextSub
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    Button(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onRetryNet()
-                        },
-                        modifier = Modifier.fillMaxWidth().height(46.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("重新检测网络", fontWeight = FontWeight.Bold)
-                    }
-                } else if (!licensed) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MintNeon, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("网络校验通过 · 请在 10 秒内输入注册码", fontSize = 12.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color.Black.copy(alpha = 0.45f))
-                            .border(1.dp, CyanNeon.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                clipboard.setText(AnnotatedString(machineCode))
-                                errorMsg = "本机机器码已复制"
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text("本机机器码（通用卡密可不填此项）", fontSize = 10.sp, color = TextDim)
-                            Text(machineCode, fontSize = 13.5.sp, fontWeight = FontWeight.Black, fontFamily = FontFamily.Monospace, color = CyanNeon)
-                        }
-                        Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = TextSub, modifier = Modifier.size(17.dp))
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = licenseInput,
-                        onValueChange = { licenseInput = it; errorMsg = "" },
-                        label = { Text("粘贴 V1 卡密或签名注册码") },
-                        singleLine = false,
-                        maxLines = 3,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = TextBright,
-                            unfocusedTextColor = TextBright,
-                            focusedBorderColor = cdColor,
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
-                            focusedLabelColor = cdColor,
-                            unfocusedLabelColor = TextDim,
-                            cursorColor = cdColor
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (errorMsg.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
+                when {
+                    threatMsg != null -> {
                         Text(
-                            errorMsg,
-                            fontSize = 12.sp,
-                            color = if (errorMsg.contains("复制")) MintNeon else RoseNeon,
-                            textAlign = TextAlign.Start
+                            "$threatMsg，已阻断运行以保护核心调度代码。",
+                            fontSize = 13.sp,
+                            color = RoseNeon,
+                            fontWeight = FontWeight.Bold
                         )
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Button(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            LicenseGuard.activateWithCode(ctx, licenseInput).fold(
-                                onSuccess = { onActivated() },
-                                onFailure = { errorMsg = it.message ?: "验签失败" }
+                    cloudStatus.checking -> {
+                        Text("正在同步公网权威时间与云端策略，请稍候...", fontSize = 13.sp, color = CyanNeon)
+                    }
+                    !cloudStatus.online -> {
+                        Text("公网时间 / 策略校验失败", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = RoseNeon)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "本软件已开启无网络禁止进入保护（${cloudStatus.error}）。请开启网络后重试。",
+                            fontSize = 12.sp,
+                            color = TextSub
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onRetryNet()
+                            },
+                            modifier = Modifier.fillMaxWidth().height(46.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("重新联网授时", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    needUpdate -> {
+                        Text("发现强制更新版本 v${cloudStatus.policy.latestVersionName}", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = AmberNeon)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            cloudStatus.policy.changelog.ifEmpty { "当前版本（${BuildConfig.VERSION_NAME}）已停用，请覆盖安装最新版本后继续使用。" },
+                            fontSize = 12.sp,
+                            color = TextSub
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = {
+                                runCatching {
+                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cloudStatus.policy.updateUrl)))
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AmberNeon, contentColor = Color.Black)
+                        ) {
+                            Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("立即前往下载覆盖更新", fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                    else -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MintNeon, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("公网授时已锚定（${cloudStatus.timeSource}）· 请在 10 秒内输入注册码", fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Black.copy(alpha = 0.45f))
+                                .border(1.dp, CyanNeon.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    clipboard.setText(AnnotatedString(machineCode))
+                                    errorMsg = "本机机器码已复制"
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("本机多维硬件机器码（通用卡密可不填）", fontSize = 10.sp, color = TextDim)
+                                Text(machineCode, fontSize = 12.5.sp, fontWeight = FontWeight.Black, fontFamily = FontFamily.Monospace, color = CyanNeon)
+                            }
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = TextSub, modifier = Modifier.size(17.dp))
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = licenseInput,
+                            onValueChange = { licenseInput = it; errorMsg = "" },
+                            label = { Text("粘贴 V1 卡密或签名注册码") },
+                            singleLine = false,
+                            maxLines = 3,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = TextBright,
+                                unfocusedTextColor = TextBright,
+                                focusedBorderColor = cdColor,
+                                unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                                focusedLabelColor = cdColor,
+                                unfocusedLabelColor = TextDim,
+                                cursorColor = cdColor
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (errorMsg.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                errorMsg,
+                                fontSize = 12.sp,
+                                color = if (errorMsg.contains("复制")) MintNeon else RoseNeon,
+                                textAlign = TextAlign.Start
                             )
-                        },
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = cdColor, contentColor = Color.Black)
-                    ) {
-                        Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("验签解锁进入驾驶舱", fontWeight = FontWeight.ExtraBold)
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val res = LicenseGuard.activateWithCode(ctx, licenseInput, cloudStatus)
+                                if (res.valid) {
+                                    onActivated(res)
+                                } else {
+                                    errorMsg = res.error
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = cdColor, contentColor = Color.Black)
+                        ) {
+                            Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("验签解锁进入驾驶舱", fontWeight = FontWeight.ExtraBold)
+                        }
                     }
                 }
             }
@@ -465,8 +544,10 @@ private fun SecurityAndNetGateScreen(
 @Composable
 private fun MainCockpitApp(
     cloudStatus: CloudStatus,
+    licenseInfo: LicenseInfo,
+    onRefreshCloud: () -> Unit,
     onReplayOnboarding: () -> Unit,
-    onRevokeLicense: () -> Unit
+    onLicenseInvalidated: (String) -> Unit
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -480,6 +561,7 @@ private fun MainCockpitApp(
     var pollIntervalMs by remember { mutableIntStateOf(1500) }
     var logText by remember { mutableStateOf("正在初始化长驻 Root 通道...") }
     var confirmAction by remember { mutableStateOf<Pair<String, suspend () -> Unit>?>(null) }
+    var nowNetSec by remember { mutableLongStateOf(cloudStatus.currentNetTimeSec()) }
 
     val history = remember { mutableStateMapOf<String, List<Float>>() }
     val hiddenClusters = remember { mutableStateMapOf<String, Boolean>() }
@@ -488,6 +570,21 @@ private fun MainCockpitApp(
         scope.launch {
             snackbar.currentSnackbarData?.dismiss()
             snackbar.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(cloudStatus, licenseInfo) {
+        while (true) {
+            delay(1000L)
+            nowNetSec = cloudStatus.currentNetTimeSec()
+            SecurityShield.detectThreat(ctx)?.let {
+                onLicenseInvalidated(it)
+                break
+            }
+            if (licenseInfo.isExpiredAt(nowNetSec)) {
+                onLicenseInvalidated("授权已到期（公网时间实时核验），请重新输入注册码")
+                break
+            }
         }
     }
 
@@ -508,11 +605,46 @@ private fun MainCockpitApp(
         }
     }
 
+    val countdownText = licenseInfo.formatRemaining(nowNetSec)
+    val expiringSoon = licenseInfo.expSec > 0L && (licenseInfo.expSec - nowNetSec) in 1L..300L
+
     Box(modifier = Modifier.fillMaxSize()) {
         AuroraLiquidBackground()
 
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-            TopBrandBar(snapshot)
+            TopBrandBar(snapshot, countdownText, expiringSoon)
+
+            if (cloudStatus.policy.announcement.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(AmberNeon.copy(alpha = 0.16f))
+                        .border(1.dp, AmberNeon.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text("公告：${cloudStatus.policy.announcement}", fontSize = 11.sp, color = AmberNeon, fontWeight = FontWeight.SemiBold)
+                }
+            } else if (cloudStatus.optionalUpdateAvailable()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CyanNeon.copy(alpha = 0.16f))
+                        .border(1.dp, CyanNeon.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .clickable {
+                            runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cloudStatus.policy.updateUrl))) }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("发现新版 v${cloudStatus.policy.latestVersionName} 可选更新", fontSize = 11.sp, color = CyanNeon, fontWeight = FontWeight.Bold)
+                    Text("点击下载", fontSize = 11.sp, color = TextBright, fontWeight = FontWeight.Bold)
+                }
+            }
 
             AnimatedContent(
                 targetState = selectedTab,
@@ -590,13 +722,26 @@ private fun MainCockpitApp(
                                 toast(RootEngine.setIoReadAhead(kb))
                                 snapshot = RootEngine.pollTelemetry()
                             }
+                        },
+                        onSetTcp = { algo ->
+                            scope.launch {
+                                toast(RootEngine.setTcpCongestion(algo))
+                                snapshot = RootEngine.pollTelemetry()
+                            }
                         }
                     )
                     3 -> GuardScreen(
                         snapshot = snapshot,
                         machineCode = LicenseGuard.getMachineCode(ctx),
                         cloudStatus = cloudStatus,
+                        licenseInfo = licenseInfo,
+                        countdownText = countdownText,
                         logText = logText,
+                        onRefreshCloud = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onRefreshCloud()
+                            toast("正在拉取最新云端策略与公网时间")
+                        },
                         onRefreshLogs = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             logText = RootEngine.getLogsText()
@@ -627,11 +772,12 @@ private fun MainCockpitApp(
                         },
                         onCopyDiag = {
                             val report = buildString {
-                                appendLine("=== OP12 GOVERNOR PRO v3.2 DIAG ===")
-                                appendLine("Model: ${snapshot.model} | Android ${snapshot.androidVer} | SELinux: ${snapshot.selinux}")
-                                appendLine("Load: ${snapshot.load1m} | Mem: ${snapshot.memPct}%")
+                                appendLine("=== OP12 GOVERNOR PRO v${BuildConfig.VERSION_NAME} DIAG ===")
+                                appendLine("Model: ${snapshot.model} | Android ${snapshot.androidVer} | Kernel ${snapshot.kernelVer} | SELinux: ${snapshot.selinux}")
+                                appendLine("Load: ${snapshot.load1m} | RAM: ${snapshot.memUsedMb}/${snapshot.memTotalMb}MB (${snapshot.memPct}%) | TCP: ${snapshot.tcpCc}")
                                 appendLine("Temps: CPU=${snapshot.cpuTempC}C GPU=${snapshot.gpuTempC}C Batt=${snapshot.battTempC}C")
                                 appendLine("Battery: ${snapshot.battMa}mA ${snapshot.battVoltV}V ${snapshot.battWatts}W SOH=${snapshot.battSoh}%")
+                                appendLine("License: ${licenseInfo.tierLabel} | $countdownText | Nonce=${licenseInfo.nonce}")
                                 snapshot.clusters.forEach {
                                     appendLine("${it.name}: cur=${it.curKhz} min=${it.minKhz} max=${it.maxKhz} gov=${it.gov}")
                                 }
@@ -643,7 +789,7 @@ private fun MainCockpitApp(
                             toast("完整诊断报告已复制到剪贴板")
                         },
                         onReplayOnboarding = onReplayOnboarding,
-                        onRevokeLicense = onRevokeLicense
+                        onRevokeLicense = { onLicenseInvalidated("已手动锁定授权") }
                     )
                 }
             }
@@ -763,6 +909,8 @@ private fun CockpitScreen(
         }
 
         item { WaferTopologyCard(snapshot) }
+        item { MemoryAndKernelCard(snapshot) }
+        item { TopProcessesCard(snapshot) }
 
         item {
             GlassCard {
@@ -1038,7 +1186,8 @@ private fun KernelScreen(
     snapshot: TelemetrySnapshot,
     onSetRateLimit: (Int) -> Unit,
     onSetUclamp: (Int) -> Unit,
-    onSetIo: (Int) -> Unit
+    onSetIo: (Int) -> Unit,
+    onSetTcp: (String) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     LazyColumn(
@@ -1114,6 +1263,29 @@ private fun KernelScreen(
                 }
             }
         }
+        item {
+            GlassCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("TCP 网络拥塞控制算法", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                    Text(snapshot.tcpCc, fontSize = 13.sp, color = AmberNeon, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("bbr" to "BBR 极速低延迟", "cubic" to "Cubic 默认稳态").forEach { (algo, txt) ->
+                        val active = snapshot.tcpCc == algo
+                        Button(
+                            onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSetTcp(algo) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (active) AmberNeon.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.10f),
+                                contentColor = TextBright
+                            )
+                        ) { Text(txt, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1123,7 +1295,10 @@ private fun GuardScreen(
     snapshot: TelemetrySnapshot,
     machineCode: String,
     cloudStatus: CloudStatus,
+    licenseInfo: LicenseInfo,
+    countdownText: String,
     logText: String,
+    onRefreshCloud: () -> Unit,
     onRefreshLogs: () -> Unit,
     onToggleSafeMode: () -> Unit,
     onRestoreStock: () -> Unit,
@@ -1136,30 +1311,40 @@ private fun GuardScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            GlassCard(glowAccent = MintNeon.copy(alpha = 0.4f)) {
+            GlassCard(glowAccent = MintNeon.copy(alpha = 0.45f)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MintNeon, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("ECDSA 一机一码授权状态", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                        Text("授权详情与公网校对", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
                     }
-                    Text("已激活", fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.Bold)
+                    Text(licenseInfo.tierLabel, fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(6.dp))
-                Text("机器码: $machineCode", fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = CyanNeon)
-                Text("云端版本校验: ${cloudStatus.latestCommitSha} (${cloudStatus.latestTime})", fontSize = 11.sp, color = TextDim)
-                Spacer(Modifier.height(8.dp))
+                Text(countdownText, fontSize = 13.5.sp, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace, color = AmberNeon)
+                Spacer(Modifier.height(4.dp))
+                Text("机器码: $machineCode", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = CyanNeon)
+                if (licenseInfo.nonce.isNotEmpty()) {
+                    Text("卡密序列号 (Nonce): ${licenseInfo.nonce}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = TextSub)
+                }
+                Text("公网时间源: ${cloudStatus.timeSource} · 本地版本 v${BuildConfig.VERSION_NAME} (云端最新 v${cloudStatus.policy.latestVersionName})", fontSize = 10.5.sp, color = TextDim)
+                Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onRefreshCloud,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanNeon.copy(alpha = 0.22f), contentColor = CyanNeon)
+                    ) { Text("刷新云端策略", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
                     Button(
                         onClick = onReplayOnboarding,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.12f), contentColor = TextBright)
-                    ) { Text("重看引导", fontSize = 12.sp) }
+                    ) { Text("重看引导", fontSize = 11.5.sp) }
                     Button(
                         onClick = onRevokeLicense,
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = RoseNeon.copy(alpha = 0.22f), contentColor = Color(0xFFFECACA))
-                    ) { Text("锁定授权", fontSize = 12.sp) }
+                    ) { Text("锁定授权", fontSize = 11.5.sp) }
                 }
             }
         }
