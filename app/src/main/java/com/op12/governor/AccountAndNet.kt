@@ -12,6 +12,7 @@ import android.util.Base64
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -51,7 +52,8 @@ data class CloudStatus(
     val netSyncElapsedMs: Long = 0L,
     val timeSource: String = "",
     val policy: CloudPolicy = CloudPolicy(),
-    val error: String = ""
+    val error: String = "",
+    val realtimeChannelOk: Boolean = false
 ) {
     fun currentNetTimeSec(): Long {
         if (netSyncTimeSec <= 0L || netSyncElapsedMs <= 0L) return 0L
@@ -67,6 +69,7 @@ data class LicenseInfo(
     val valid: Boolean = false,
     val tierLabel: String = "未授权",
     val nonce: String = "",
+    val token: String = "",
     val expSec: Long = 0L,
     val isMachineBound: Boolean = false,
     val error: String = ""
@@ -142,6 +145,8 @@ object LicenseGuard {
     private const val PREF_NAME = "op12_gov_license_v4"
     private const val KEY_SIG = "ecdsa_license_token"
     private const val KEY_ONBOARDED = "onboarded_v4"
+    private const val KEY_TELEM_URL = "cached_telemetry_url"
+    private const val KEY_TELEM_KEY = "cached_telemetry_key"
 
     private val PUB_MASK = intArrayOf(0x5A, 0x3C, 0xA7, 0x91, 0x4E, 0xC3, 0x77, 0x29)
     private val PUB_ENC = intArrayOf(
@@ -167,6 +172,20 @@ object LicenseGuard {
 
     fun setOnboarded(ctx: Context, done: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_ONBOARDED, done).apply()
+    }
+
+    fun getCachedTelemetry(ctx: Context): Pair<String, String> {
+        val p = prefs(ctx)
+        return (p.getString(KEY_TELEM_URL, "") ?: "") to (p.getString(KEY_TELEM_KEY, "") ?: "")
+    }
+
+    fun saveCachedTelemetry(ctx: Context, url: String, key: String) {
+        if (url.isNotBlank()) {
+            prefs(ctx).edit()
+                .putString(KEY_TELEM_URL, url.trim())
+                .putString(KEY_TELEM_KEY, key.trim())
+                .apply()
+        }
     }
 
     @SuppressLint("HardwareIds")
@@ -270,12 +289,12 @@ object LicenseGuard {
                 return LicenseInfo(error = "ECDSA 验签失败，注册码无效")
             }
             val tier = if (expSec == 0L) "永久通用卡" else "限时通用卡"
-            return LicenseInfo(valid = true, tierLabel = tier, nonce = nonce, expSec = expSec, isMachineBound = false)
+            return LicenseInfo(valid = true, tierLabel = tier, nonce = nonce, token = token, expSec = expSec, isMachineBound = false)
         }
 
         val mc = getMachineCode(ctx)
         return if (verifyRawOrDer(mc.toByteArray(Charsets.UTF_8), token, urlSafe = false)) {
-            LicenseInfo(valid = true, tierLabel = "一机一码永久授权", nonce = "", expSec = 0L, isMachineBound = true)
+            LicenseInfo(valid = true, tierLabel = "一机一码永久授权", nonce = "", token = token, expSec = 0L, isMachineBound = true)
         } else {
             LicenseInfo(error = "ECDSA 公钥验签失败，注册码无效")
         }
@@ -335,11 +354,52 @@ object CloudChecker {
     @Volatile
     private var fallbackPollCount = 0
 
-    suspend fun syncPolicyAndTime(): CloudStatus = withContext(Dispatchers.IO) {
+    private fun isUpstash(url: String): Boolean =
+        url.trim().contains("upstash.io", ignoreCase = true)
+
+    private fun giteeParse(url: String): Pair<String, String>? {
+        val clean = url.trim()
+        if (!clean.startsWith("gitee://", ignoreCase = true)) return null
+        val parts = clean.substring(8).trim('/').split('/')
+        if (parts.size < 2) return null
+        return parts[0] to parts[1]
+    }
+
+    private fun fetchUpstashPolicySync(baseUrl: String, token: String): CloudPolicy? {
+        if (!isUpstash(baseUrl) || token.isBlank()) return null
+        return runCatching {
+            val cleanBase = baseUrl.trim().trimEnd('/')
+            val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 2500
+                readTimeout = 2500
+                setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            val cmd = JSONArray().apply { put("GET"); put("op12_policy") }
+            conn.outputStream.use { it.write(cmd.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@runCatching null
+            }
+            val raw = conn.inputStream.bufferedReader().readText()
+            conn.disconnect()
+            val policyJson = JSONObject(raw).optString("result", "")
+            if (policyJson.isBlank() || policyJson == "null") return@runCatching null
+            parsePolicy(policyJson)
+        }.getOrNull()
+    }
+
+    suspend fun syncPolicyAndTime(ctx: Context? = null): CloudStatus = withContext(Dispatchers.IO) {
         var lastErr = "未检测到可用网络"
-        // If stuck on jsDelivr CDN cache (idx >= 3), re-probe real-time mirrors every 10 polls
         val startIdx = if (preferredMirrorIdx >= 4 && (++fallbackPollCount % 10 == 0)) 0 else preferredMirrorIdx
         val ordered = (0 until POLICY_MIRRORS.size).map { (startIdx + it) % POLICY_MIRRORS.size }
+
+        var githubPolicy: CloudPolicy? = null
+        var netSec = 0L
+        var timeSource = "Cloud"
+
         for (idx in ordered) {
             val mirror = POLICY_MIRRORS[idx]
             val attempt = runCatching {
@@ -358,52 +418,82 @@ object CloudChecker {
                     conn.disconnect()
                     error("HTTP $code")
                 }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                var netSec = conn.date / 1000L
+                val body = conn.inputStream.bufferedReader().readText()
+                var sec = conn.date / 1000L
                 conn.disconnect()
-                var timeSource = "Cloud"
-                if (netSec <= 0L) {
-                    netSec = fetchFallbackNetTimeSec()
-                    timeSource = "HTTPS"
+                var src = "Cloud"
+                if (sec <= 0L) {
+                    sec = fetchFallbackNetTimeSec()
+                    src = "HTTPS"
                 }
-                if (netSec <= 0L) {
-                    error("时间校验失败")
-                }
-                val policy = parsePolicy(body)
-                if (policy.updatedAt > 0L && policy.updatedAt < lastAppliedUpdatedAt) {
+                if (sec <= 0L) error("时间校验失败")
+                val parsed = parsePolicy(body)
+                if (parsed.updatedAt > 0L && parsed.updatedAt < lastAppliedUpdatedAt) {
                     error("CDN缓存版本过旧")
                 }
-                if (policy.updatedAt > lastAppliedUpdatedAt) {
-                    lastAppliedUpdatedAt = policy.updatedAt
-                }
-                CloudStatus(
-                    checking = false,
-                    online = true,
-                    netSyncTimeSec = netSec,
-                    netSyncElapsedMs = SystemClock.elapsedRealtime(),
-                    timeSource = timeSource,
-                    policy = policy
-                )
+                Triple(parsed, sec, src)
             }
             if (attempt.isSuccess) {
                 preferredMirrorIdx = idx
-                return@withContext attempt.getOrThrow()
+                val (p, s, src) = attempt.getOrThrow()
+                githubPolicy = p
+                netSec = s
+                timeSource = src
+                break
             }
             lastErr = attempt.exceptionOrNull()?.message ?: lastErr
         }
-        CloudStatus(online = false, error = lastErr)
-    }
 
-    private fun giteeParse(url: String): Pair<String, String>? {
-        val clean = url.trim()
-        if (!clean.startsWith("gitee://", ignoreCase = true)) return null
-        val parts = clean.substring(8).trim('/').split('/')
-        if (parts.size < 2) return null
-        return parts[0] to parts[1]
-    }
+        val cached = ctx?.let { LicenseGuard.getCachedTelemetry(it) }
+        val activeTelemUrl = githubPolicy?.telemetryUrl?.ifBlank { cached?.first ?: "" } ?: (cached?.first ?: "")
+        val activeTelemKey = githubPolicy?.telemetryAnonKey?.ifBlank { cached?.second ?: "" } ?: (cached?.second ?: "")
+        if (ctx != null && activeTelemUrl.isNotBlank()) {
+            LicenseGuard.saveCachedTelemetry(ctx, activeTelemUrl, activeTelemKey)
+        }
 
-    private fun isUpstash(url: String): Boolean =
-        url.trim().contains("upstash.io", ignoreCase = true)
+        val upstashPolicy = if (activeTelemUrl.isNotBlank() && activeTelemKey.isNotBlank()) {
+            fetchUpstashPolicySync(activeTelemUrl, activeTelemKey)
+        } else null
+
+        if (githubPolicy == null && upstashPolicy == null) {
+            return@withContext CloudStatus(online = false, error = lastErr)
+        }
+
+        if (netSec <= 0L) {
+            netSec = fetchFallbackNetTimeSec()
+            timeSource = "HTTPS"
+        }
+        if (netSec <= 0L) {
+            return@withContext CloudStatus(online = false, error = "公网授时失败")
+        }
+
+        val finalPolicy = when {
+            upstashPolicy != null && githubPolicy != null -> {
+                if (upstashPolicy.updatedAt >= githubPolicy.updatedAt) {
+                    upstashPolicy.copy(
+                        telemetryUrl = upstashPolicy.telemetryUrl.ifBlank { githubPolicy.telemetryUrl },
+                        telemetryAnonKey = upstashPolicy.telemetryAnonKey.ifBlank { githubPolicy.telemetryAnonKey }
+                    )
+                } else githubPolicy
+            }
+            upstashPolicy != null -> upstashPolicy
+            else -> githubPolicy!!
+        }
+
+        if (finalPolicy.updatedAt > lastAppliedUpdatedAt) {
+            lastAppliedUpdatedAt = finalPolicy.updatedAt
+        }
+
+        CloudStatus(
+            checking = false,
+            online = true,
+            netSyncTimeSec = netSec,
+            netSyncElapsedMs = SystemClock.elapsedRealtime(),
+            timeSource = if (upstashPolicy != null) "Upstash" else timeSource,
+            policy = finalPolicy,
+            realtimeChannelOk = upstashPolicy != null
+        )
+    }
 
     suspend fun claimCard(
         telemetryUrl: String,
@@ -431,7 +521,7 @@ object CloudChecker {
                     }
                     var foundBound: String? = null
                     if (getConn.responseCode in 200..299) {
-                        val arr = org.json.JSONArray(getConn.inputStream.bufferedReader().readText())
+                        val arr = JSONArray(getConn.inputStream.bufferedReader().readText())
                         for (i in 0 until arr.length()) {
                             val item = arr.getJSONObject(i)
                             if (item.optString("title") == title) {
@@ -466,29 +556,29 @@ object CloudChecker {
                     val c1 = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
-                        connectTimeout = 3000
-                        readTimeout = 3000
+                        connectTimeout = 3500
+                        readTimeout = 3500
                         setRequestProperty("Authorization", "Bearer $key")
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
-                    val cmd = org.json.JSONArray().apply { put("HSETNX"); put("op12_claims"); put(nc); put(mc) }
+                    val cmd = JSONArray().apply { put("HSETNX"); put("op12_claims"); put(nc); put(mc) }
                     c1.outputStream.use { it.write(cmd.toString().toByteArray(Charsets.UTF_8)) }
                     val r1 = if (c1.responseCode in 200..299) c1.inputStream.bufferedReader().readText() else ""
                     c1.disconnect()
-                    if (JSONObject(r1).optInt("result", 1) == 0) {
+                    if (r1.isNotBlank() && JSONObject(r1).optInt("result", 1) == 0) {
                         val c2 = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"
                             doOutput = true
-                            connectTimeout = 3000
-                            readTimeout = 3000
+                            connectTimeout = 3500
+                            readTimeout = 3500
                             setRequestProperty("Authorization", "Bearer $key")
                             setRequestProperty("Content-Type", "application/json; charset=utf-8")
                         }
-                        val cmd2 = org.json.JSONArray().apply { put("HGET"); put("op12_claims"); put(nc) }
+                        val cmd2 = JSONArray().apply { put("HGET"); put("op12_claims"); put(nc) }
                         c2.outputStream.use { it.write(cmd2.toString().toByteArray(Charsets.UTF_8)) }
                         val r2 = if (c2.responseCode in 200..299) c2.inputStream.bufferedReader().readText() else ""
                         c2.disconnect()
-                        val boundMc = JSONObject(r2).optString("result", "").uppercase()
+                        val boundMc = if (r2.isNotBlank()) JSONObject(r2).optString("result", "").uppercase() else ""
                         if (boundMc.isNotEmpty() && boundMc != mc) alreadyBound = true
                     }
                 }
@@ -522,25 +612,30 @@ object CloudChecker {
         telemetryAnonKey: String,
         info: LicenseInfo,
         machineCode: String
-    ) = withContext(Dispatchers.IO) {
-        if (telemetryUrl.isBlank()) return@withContext
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (telemetryUrl.isBlank()) return@withContext Result.failure(Exception("未配置同步通道"))
         val cleanBase = telemetryUrl.trim().trimEnd('/')
         val key = telemetryAnonKey.trim()
         runCatching {
             val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
             val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
             val androidVer = Build.VERSION.RELEASE ?: ""
+            val kernelVer = System.getProperty("os.version") ?: ""
             val nowTs = System.currentTimeMillis() / 1000L
             val mc = machineCode.uppercase()
             val nc = info.nonce.uppercase()
             val payload = JSONObject().apply {
                 put("machineCode", mc)
                 put("nonce", nc)
+                put("token", info.token)
+                put("brand", Build.MANUFACTURER)
                 put("model", model)
                 put("soc", soc)
                 put("androidVer", androidVer)
+                put("kernel", kernelVer)
                 put("appVer", BuildConfig.VERSION_NAME)
                 put("expSec", info.expSec)
+                put("tierLabel", info.tierLabel)
                 put("ts", nowTs)
             }
             val gitee = giteeParse(cleanBase)
@@ -551,12 +646,12 @@ object CloudChecker {
                     val qUrl = "https://gitee.com/api/v5/repos/$owner/$repo/issues?access_token=$key&state=open&per_page=20&q=$title"
                     val getConn = (URL(qUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
-                        connectTimeout = 3000
-                        readTimeout = 3000
+                        connectTimeout = 3500
+                        readTimeout = 3500
                     }
                     var issueNum = ""
                     if (getConn.responseCode in 200..299) {
-                        val arr = org.json.JSONArray(getConn.inputStream.bufferedReader().readText())
+                        val arr = JSONArray(getConn.inputStream.bufferedReader().readText())
                         for (i in 0 until arr.length()) {
                             val item = arr.getJSONObject(i)
                             if (item.optString("title") == title) {
@@ -570,8 +665,8 @@ object CloudChecker {
                         val patchConn = (URL("https://gitee.com/api/v5/repos/$owner/issues/$issueNum").openConnection() as HttpURLConnection).apply {
                             requestMethod = "PATCH"
                             doOutput = true
-                            connectTimeout = 3000
-                            readTimeout = 3000
+                            connectTimeout = 3500
+                            readTimeout = 3500
                             setRequestProperty("Content-Type", "application/json; charset=utf-8")
                         }
                         val body = JSONObject().apply {
@@ -580,14 +675,15 @@ object CloudChecker {
                             put("body", payload.toString())
                         }
                         patchConn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                        patchConn.responseCode
+                        val code = patchConn.responseCode
                         patchConn.disconnect()
+                        if (code !in 200..299) error("Gitee PATCH HTTP $code")
                     } else {
                         val postConn = (URL("https://gitee.com/api/v5/repos/$owner/issues").openConnection() as HttpURLConnection).apply {
                             requestMethod = "POST"
                             doOutput = true
-                            connectTimeout = 3000
-                            readTimeout = 3000
+                            connectTimeout = 3500
+                            readTimeout = 3500
                             setRequestProperty("Content-Type", "application/json; charset=utf-8")
                         }
                         val body = JSONObject().apply {
@@ -597,35 +693,38 @@ object CloudChecker {
                             put("body", payload.toString())
                         }
                         postConn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                        postConn.responseCode
+                        val code = postConn.responseCode
                         postConn.disconnect()
+                        if (code !in 200..299) error("Gitee POST HTTP $code")
                     }
                 }
                 isUpstash(cleanBase) && key.isNotBlank() -> {
                     val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
-                        connectTimeout = 3000
-                        readTimeout = 3000
+                        connectTimeout = 4000
+                        readTimeout = 4000
                         setRequestProperty("Authorization", "Bearer $key")
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
-                    val cmd = org.json.JSONArray().apply { put("HSET"); put("op12_devices"); put(mc); put(payload.toString()) }
+                    val cmd = JSONArray().apply { put("HSET"); put("op12_devices"); put(mc); put(payload.toString()) }
                     conn.outputStream.use { it.write(cmd.toString().toByteArray(Charsets.UTF_8)) }
-                    conn.responseCode
+                    val code = conn.responseCode
                     conn.disconnect()
+                    if (code !in 200..299) error("Upstash HTTP $code")
                 }
                 else -> {
                     val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
-                        connectTimeout = 3000
-                        readTimeout = 3000
+                        connectTimeout = 3500
+                        readTimeout = 3500
                         setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     }
                     conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-                    conn.responseCode
+                    val code = conn.responseCode
                     conn.disconnect()
+                    if (code !in 200..299) error("HTTP $code")
                 }
             }
         }
