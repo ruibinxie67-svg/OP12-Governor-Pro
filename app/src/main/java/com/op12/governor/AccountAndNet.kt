@@ -39,6 +39,7 @@ data class CloudPolicy(
     val revokedNonces: Set<String> = emptySet(),
     val updatedAt: Long = 0L,
     val telemetryUrl: String = "",
+    val telemetryAnonKey: String = "",
     val updateEnabled: Boolean = true,
     val expOverrides: Map<String, Long> = emptyMap()
 )
@@ -322,6 +323,7 @@ object CloudChecker {
     private val POLICY_MIRRORS = listOf(
         "https://ghfast.top/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://gh-proxy.com/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
+        "https://mirror.ghproxy.com/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://cdn.jsdelivr.net/gh/ruibinxie67-svg/OP12-Governor-Pro@main/cloud_policy.json",
         "https://fastly.jsdelivr.net/gh/ruibinxie67-svg/OP12-Governor-Pro@main/cloud_policy.json"
@@ -336,7 +338,7 @@ object CloudChecker {
     suspend fun syncPolicyAndTime(): CloudStatus = withContext(Dispatchers.IO) {
         var lastErr = "未检测到可用网络"
         // If stuck on jsDelivr CDN cache (idx >= 3), re-probe real-time mirrors every 10 polls
-        val startIdx = if (preferredMirrorIdx >= 3 && (++fallbackPollCount % 10 == 0)) 0 else preferredMirrorIdx
+        val startIdx = if (preferredMirrorIdx >= 4 && (++fallbackPollCount % 10 == 0)) 0 else preferredMirrorIdx
         val ordered = (0 until POLICY_MIRRORS.size).map { (startIdx + it) % POLICY_MIRRORS.size }
         for (idx in ordered) {
             val mirror = POLICY_MIRRORS[idx]
@@ -394,66 +396,135 @@ object CloudChecker {
 
     suspend fun claimCard(
         telemetryUrl: String,
+        telemetryAnonKey: String,
         nonce: String,
         machineCode: String
     ): Result<Unit> = withContext(Dispatchers.IO) {
         if (telemetryUrl.isBlank() || nonce.isBlank()) return@withContext Result.success(Unit)
+        val cleanBase = telemetryUrl.trim().trimEnd('/')
+        var alreadyBound = false
         runCatching {
-            val payload = JSONObject().apply {
-                put("event", "claim")
-                put("nonce", nonce.uppercase())
-                put("machineCode", machineCode.uppercase())
-                put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-                put("soc", if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE)
-                put("androidVer", Build.VERSION.RELEASE ?: "")
-                put("appVer", BuildConfig.VERSION_NAME)
-                put("ts", System.currentTimeMillis() / 1000L)
-            }
-            val conn = (URL(telemetryUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 3000
-                readTimeout = 3000
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            }
-            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText() ?: ""
-            conn.disconnect()
-            if (code == 403 || respText.contains("ALREADY_BOUND")) {
-                error("该卡密已绑定其他设备，禁止一码多用")
+            if (telemetryAnonKey.isNotBlank()) {
+                val postUrl = "$cleanBase/rest/v1/op12_claims"
+                val payload = JSONObject().apply {
+                    put("nonce", nonce.uppercase())
+                    put("machine_code", machineCode.uppercase())
+                }
+                val conn = (URL(postUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 2500
+                    readTimeout = 2500
+                    setRequestProperty("apikey", telemetryAnonKey.trim())
+                    setRequestProperty("Authorization", "Bearer ${telemetryAnonKey.trim()}")
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code == 409) {
+                    val chkConn = (URL("$cleanBase/rest/v1/op12_claims?nonce=eq.${nonce.uppercase()}&select=machine_code").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 2500
+                        readTimeout = 2500
+                        setRequestProperty("apikey", telemetryAnonKey.trim())
+                        setRequestProperty("Authorization", "Bearer ${telemetryAnonKey.trim()}")
+                    }
+                    if (chkConn.responseCode in 200..299) {
+                        val arr = org.json.JSONArray(chkConn.inputStream.bufferedReader().readText())
+                        if (arr.length() > 0) {
+                            val boundMc = arr.getJSONObject(0).optString("machine_code").uppercase()
+                            if (boundMc.isNotEmpty() && boundMc != machineCode.uppercase()) {
+                                alreadyBound = true
+                            }
+                        }
+                    }
+                    chkConn.disconnect()
+                }
+            } else {
+                val payload = JSONObject().apply {
+                    put("event", "claim")
+                    put("nonce", nonce.uppercase())
+                    put("machineCode", machineCode.uppercase())
+                    put("ts", System.currentTimeMillis() / 1000L)
+                }
+                val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 2500
+                    readTimeout = 2500
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.readText() ?: ""
+                conn.disconnect()
+                if (code == 403 || respText.contains("ALREADY_BOUND")) alreadyBound = true
             }
         }
+        if (alreadyBound) Result.failure(Exception("该卡密已绑定其他设备，禁止一码多用")) else Result.success(Unit)
     }
 
     suspend fun reportActivation(
         telemetryUrl: String,
+        telemetryAnonKey: String,
         info: LicenseInfo,
         machineCode: String
     ) = withContext(Dispatchers.IO) {
         if (telemetryUrl.isBlank()) return@withContext
+        val cleanBase = telemetryUrl.trim().trimEnd('/')
         runCatching {
-            val payload = JSONObject().apply {
-                put("event", "activate")
-                put("nonce", info.nonce)
-                put("machineCode", machineCode)
-                put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-                put("soc", if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE)
-                put("androidVer", Build.VERSION.RELEASE ?: "")
-                put("appVer", BuildConfig.VERSION_NAME)
-                put("expSec", info.expSec)
-                put("ts", System.currentTimeMillis() / 1000L)
+            val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+            val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
+            val androidVer = Build.VERSION.RELEASE ?: ""
+            val nowTs = System.currentTimeMillis() / 1000L
+            if (telemetryAnonKey.isNotBlank()) {
+                val payload = JSONObject().apply {
+                    put("machine_code", machineCode.uppercase())
+                    put("nonce", info.nonce.uppercase())
+                    put("model", model)
+                    put("soc", soc)
+                    put("android_ver", androidVer)
+                    put("app_ver", BuildConfig.VERSION_NAME)
+                    put("exp_sec", info.expSec)
+                    put("ts", nowTs)
+                }
+                val conn = (URL("$cleanBase/rest/v1/op12_devices").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 3000
+                    readTimeout = 3000
+                    setRequestProperty("apikey", telemetryAnonKey.trim())
+                    setRequestProperty("Authorization", "Bearer ${telemetryAnonKey.trim()}")
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setRequestProperty("Prefer", "resolution=merge-duplicates")
+                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+                conn.disconnect()
+            } else {
+                val payload = JSONObject().apply {
+                    put("event", "activate")
+                    put("nonce", info.nonce)
+                    put("machineCode", machineCode)
+                    put("model", model)
+                    put("soc", soc)
+                    put("androidVer", androidVer)
+                    put("appVer", BuildConfig.VERSION_NAME)
+                    put("expSec", info.expSec)
+                    put("ts", nowTs)
+                }
+                val conn = (URL(cleanBase).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 3000
+                    readTimeout = 3000
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+                conn.responseCode
+                conn.disconnect()
             }
-            val conn = (URL(telemetryUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 3000
-                readTimeout = 3000
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            }
-            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-            conn.responseCode
-            conn.disconnect()
         }
     }
 
@@ -510,6 +581,7 @@ object CloudChecker {
             revokedNonces = nonces,
             updatedAt = obj.optLong("updatedAt", 0L),
             telemetryUrl = obj.optString("telemetryUrl", ""),
+            telemetryAnonKey = obj.optString("telemetryAnonKey", ""),
             updateEnabled = obj.optBoolean("updateEnabled", true),
             expOverrides = buildMap {
                 obj.optJSONObject("expOverrides")?.let { ov ->
