@@ -12,8 +12,8 @@ android {
         applicationId = "com.op12.governor"
         minSdk = 31
         targetSdk = 35
-        versionCode = 320
-        versionName = "3.2.0"
+        versionCode = 400
+        versionName = "4.0.0"
     }
 
     signingConfigs {
@@ -51,6 +51,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
