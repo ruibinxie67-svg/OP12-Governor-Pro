@@ -7,16 +7,14 @@
   "announcement": "",
   "maintenanceMode": false,
   "maintenanceMsg": "",
-  "revokedMachines": [
-    "OP12-73BE-978B-B325-B7"
-  ],
+  "revokedMachines": [],
   "revokedNonces": [
     "BBCA95AD",
     "D7598321",
     "6D070058",
     "4F07574C"
   ],
-  "updatedAt": 1797357010,
+  "updatedAt": 1797357056,
   "telemetryUrl": "https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev\/",
   "updateEnabled": true,
   "expOverrides": {}
