@@ -36,7 +36,9 @@ data class CloudPolicy(
     val maintenanceMode: Boolean = false,
     val maintenanceMsg: String = "",
     val revokedMachines: Set<String> = emptySet(),
-    val revokedNonces: Set<String> = emptySet()
+    val revokedNonces: Set<String> = emptySet(),
+    val updatedAt: Long = 0L,
+    val telemetryUrl: String = ""
 )
 
 data class CloudStatus(
@@ -119,7 +121,7 @@ object SecurityShield {
             }
         }.getOrNull()
         if (hookFound != null) {
-            return "检测到 Hook 框架注入，已阻断运行"
+            return "检测到内存 Hook 注入框架"
         }
         return null
     }
@@ -308,27 +310,35 @@ object LicenseGuard {
 
 object CloudChecker {
     private val POLICY_MIRRORS = listOf(
+        "https://ghfast.top/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://cdn.jsdelivr.net/gh/ruibinxie67-svg/OP12-Governor-Pro@main/cloud_policy.json",
         "https://fastly.jsdelivr.net/gh/ruibinxie67-svg/OP12-Governor-Pro@main/cloud_policy.json"
     )
     @Volatile
     private var preferredMirrorIdx = 0
+    @Volatile
+    private var lastAppliedUpdatedAt = 0L
+    @Volatile
+    private var fallbackPollCount = 0
 
     suspend fun syncPolicyAndTime(): CloudStatus = withContext(Dispatchers.IO) {
         var lastErr = "未检测到可用网络"
-        val startIdx = preferredMirrorIdx
+        // If stuck on jsDelivr CDN cache (idx >= 3), re-probe real-time mirrors every 10 polls
+        val startIdx = if (preferredMirrorIdx >= 3 && (++fallbackPollCount % 10 == 0)) 0 else preferredMirrorIdx
         val ordered = (0 until POLICY_MIRRORS.size).map { (startIdx + it) % POLICY_MIRRORS.size }
         for (idx in ordered) {
             val mirror = POLICY_MIRRORS[idx]
             val attempt = runCatching {
-                val url = URL("$mirror?t=${SystemClock.elapsedRealtime()}")
+                val url = URL("$mirror?t=${System.currentTimeMillis()}")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 3500
-                    readTimeout = 4500
+                    connectTimeout = 3000
+                    readTimeout = 4000
                     useCaches = false
-                    setRequestProperty("Cache-Control", "no-cache")
+                    setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+                    setRequestProperty("Pragma", "no-cache")
                     setRequestProperty("User-Agent", "OP12-Governor-Pro/${BuildConfig.VERSION_NAME}")
                 }
                 val code = conn.responseCode
@@ -348,6 +358,12 @@ object CloudChecker {
                     error("时间校验失败")
                 }
                 val policy = parsePolicy(body)
+                if (policy.updatedAt > 0L && policy.updatedAt < lastAppliedUpdatedAt) {
+                    error("CDN缓存版本过旧")
+                }
+                if (policy.updatedAt > lastAppliedUpdatedAt) {
+                    lastAppliedUpdatedAt = policy.updatedAt
+                }
                 CloudStatus(
                     checking = false,
                     online = true,
@@ -364,6 +380,37 @@ object CloudChecker {
             lastErr = attempt.exceptionOrNull()?.message ?: lastErr
         }
         CloudStatus(online = false, error = lastErr)
+    }
+
+    suspend fun reportActivation(
+        telemetryUrl: String,
+        info: LicenseInfo,
+        machineCode: String
+    ) = withContext(Dispatchers.IO) {
+        if (telemetryUrl.isBlank()) return@withContext
+        runCatching {
+            val payload = JSONObject().apply {
+                put("event", "activate")
+                put("nonce", info.nonce)
+                put("machineCode", machineCode)
+                put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+                put("soc", if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE)
+                put("androidVer", Build.VERSION.RELEASE ?: "")
+                put("appVer", BuildConfig.VERSION_NAME)
+                put("expSec", info.expSec)
+                put("ts", System.currentTimeMillis() / 1000L)
+            }
+            val conn = (URL(telemetryUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 3000
+                readTimeout = 3000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            conn.responseCode
+            conn.disconnect()
+        }
     }
 
     private fun fetchFallbackNetTimeSec(): Long {
@@ -416,7 +463,9 @@ object CloudChecker {
             maintenanceMode = obj.optBoolean("maintenanceMode", false),
             maintenanceMsg = obj.optString("maintenanceMsg", ""),
             revokedMachines = machines,
-            revokedNonces = nonces
+            revokedNonces = nonces,
+            updatedAt = obj.optLong("updatedAt", 0L),
+            telemetryUrl = obj.optString("telemetryUrl", "")
         )
     }
 }
