@@ -2,37 +2,143 @@ package com.op12.governor
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.os.Debug
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyFactory
-import java.security.MessageDigest
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+data class CloudPolicy(
+    val minVersionCode: Int = 400,
+    val latestVersionCode: Int = 400,
+    val latestVersionName: String = "4.0.0",
+    val updateUrl: String = "https://github.com/ruibinxie67-svg/OP12-Governor-Pro/actions",
+    val changelog: String = "",
+    val announcement: String = "",
+    val revokedMachines: Set<String> = emptySet(),
+    val revokedNonces: Set<String> = emptySet()
+)
 
 data class CloudStatus(
     val checking: Boolean = false,
     val online: Boolean = false,
-    val latestCommitSha: String = "",
-    val latestCommitMsg: String = "",
-    val latestTime: String = "",
+    val netSyncTimeSec: Long = 0L,
+    val netSyncElapsedMs: Long = 0L,
+    val timeSource: String = "",
+    val policy: CloudPolicy = CloudPolicy(),
     val error: String = ""
-)
+) {
+    fun currentNetTimeSec(): Long {
+        if (netSyncTimeSec <= 0L || netSyncElapsedMs <= 0L) return 0L
+        val elapsedSec = ((SystemClock.elapsedRealtime() - netSyncElapsedMs) / 1000L).coerceAtLeast(0L)
+        return netSyncTimeSec + elapsedSec
+    }
+
+    fun forceUpdateRequired(): Boolean = online && BuildConfig.VERSION_CODE < policy.minVersionCode
+    fun optionalUpdateAvailable(): Boolean = online && BuildConfig.VERSION_CODE < policy.latestVersionCode
+}
+
+data class LicenseInfo(
+    val valid: Boolean = false,
+    val tierLabel: String = "未授权",
+    val nonce: String = "",
+    val expSec: Long = 0L,
+    val isMachineBound: Boolean = false,
+    val error: String = ""
+) {
+    fun isExpiredAt(netTimeSec: Long): Boolean {
+        if (!valid) return true
+        if (expSec == 0L) return false
+        if (netTimeSec <= 0L) return true
+        return netTimeSec > expSec
+    }
+
+    fun formatRemaining(netTimeSec: Long): String {
+        if (!valid) return "未授权"
+        if (expSec == 0L) return "永久授权 · 公网时间已锚定"
+        if (netTimeSec <= 0L) return "等待公网授时"
+        val rem = expSec - netTimeSec
+        if (rem <= 0L) return "已过期"
+        val days = rem / 86400L
+        val hrs = (rem % 86400L) / 3600L
+        val mins = (rem % 3600L) / 60L
+        val secs = rem % 60L
+        return if (days > 0) {
+            String.format("剩余 %d天 %02d:%02d:%02d", days, hrs, mins, secs)
+        } else if (hrs > 0) {
+            String.format("剩余 %02d:%02d:%02d", hrs, mins, secs)
+        } else {
+            String.format("剩余 %02d:%02d", mins, secs)
+        }
+    }
+}
+
+object SecurityShield {
+    fun detectThreat(ctx: Context): String? {
+        if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
+            return "检测到调试器连接"
+        }
+        if ((ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            return "检测到可调试标记篡改"
+        }
+        val tracerPid = runCatching {
+            File("/proc/self/status").readLines()
+                .firstOrNull { it.startsWith("TracerPid:") }
+                ?.substringAfter(":")?.trim()?.toIntOrNull() ?: 0
+        }.getOrDefault(0)
+        if (tracerPid > 0) {
+            return "检测到进程被外部 Tracer($tracerPid) 附加"
+        }
+        val badHooks = listOf("frida", "gadget", "xposed", "lsposed", "substrate")
+        val hookFound = runCatching {
+            File("/proc/self/maps").bufferedReader().useLines { lines ->
+                lines.firstOrNull { line ->
+                    val low = line.lowercase()
+                    badHooks.any { low.contains(it) }
+                }
+            }
+        }.getOrNull()
+        if (hookFound != null) {
+            return "检测到内存 Hook 注入框架"
+        }
+        return null
+    }
+}
 
 object LicenseGuard {
-    private const val PREF_NAME = "op12_gov_license"
-    private const val KEY_SIG = "ecdsa_license_b64"
-    private const val KEY_ONBOARDED = "onboarded_v3"
+    private const val PREF_NAME = "op12_gov_license_v4"
+    private const val KEY_SIG = "ecdsa_license_token"
+    private const val KEY_ONBOARDED = "onboarded_v4"
 
-    // ECDSA P-256 Public Key (SPKI DER Base64) - Private key is NEVER in the APK
-    private const val PUB_KEY_B64 =
-        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUZW21x0pkPXxT9/sG0wH7x52nw9ajy6kJYwmMOyrO21lcEwShU+KNCidqR/G4PCpKZL2a/touYZ6S9yb3WtXww=="
+    private val PUB_MASK = intArrayOf(0x5A, 0x3C, 0xA7, 0x91, 0x4E, 0xC3, 0x77, 0x29)
+    private val PUB_ENC = intArrayOf(
+        106, 101, 151, 130, 72, 196, 93, 175, 18, 242, 154, 147, 79, 197, 127, 3,
+        220, 116, 105, 172, 77, 194, 112, 42, 24, 60, 163, 192, 219, 117, 160, 52,
+        115, 172, 82, 96, 1, 28, 155, 50, 22, 59, 72, 143, 56, 92, 120, 115,
+        213, 18, 3, 180, 194, 229, 71, 197, 241, 7, 202, 244, 62, 143, 101, 172,
+        21, 182, 147, 185, 211, 106, 104, 239, 186, 204, 14, 184, 220, 53, 28, 210,
+        50, 133, 33, 235, 5, 31, 236, 244, 49, 107, 100
+    )
+
+    private fun decodePubKeyBytes(): ByteArray {
+        val out = ByteArray(PUB_ENC.size)
+        for (i in PUB_ENC.indices) {
+            out[i] = (PUB_ENC[i] xor PUB_MASK[i % PUB_MASK.size]).toByte()
+        }
+        return out
+    }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
@@ -42,68 +148,101 @@ object LicenseGuard {
         prefs(ctx).edit().putBoolean(KEY_ONBOARDED, done).apply()
     }
 
-    fun isDebuggerAttached(): Boolean = Debug.isDebuggerConnected() || Debug.waitingForDebugger()
-
     @SuppressLint("HardwareIds")
     fun getMachineCode(ctx: Context): String {
         val aid = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID) ?: "0000"
-        val raw = "OP12|$aid|${Build.BOARD}|${Build.HARDWARE}|${Build.MODEL}"
-        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
-        val hex = digest.joinToString("") { "%02X".format(it) }.take(12)
-        return "OP12-${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}"
+        val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else "unknown"
+        val raw = "OP12V4|$aid|${Build.BOARD}|${Build.HARDWARE}|${Build.MODEL}|${Build.BRAND}|${Build.DEVICE}|$soc|${Build.FINGERPRINT}"
+        val mac = Mac.getInstance("HmacSHA256").apply {
+            init(SecretKeySpec("OP12-HW-GUARD-SALT-2026".toByteArray(), "HmacSHA256"))
+        }.doFinal(raw.toByteArray())
+        val hex = mac.joinToString("") { "%02X".format(it) }.take(14)
+        return "OP12-${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 14)}"
     }
 
-    fun isLicensed(ctx: Context): Boolean {
-        val saved = prefs(ctx).getString(KEY_SIG, null) ?: return false
-        return verifyToken(ctx, saved).isSuccess
-    }
-
-    fun activateWithCode(ctx: Context, licenseInput: String): Result<Unit> {
-        val clean = licenseInput.trim().replace("\n", "").replace(" ", "")
-        if (clean.length < 20) return Result.failure(IllegalArgumentException("注册码格式无效"))
-        return verifyToken(ctx, clean).onSuccess {
-            prefs(ctx).edit().putString(KEY_SIG, clean).apply()
+    fun inspectSavedLicense(ctx: Context, cloudStatus: CloudStatus): LicenseInfo {
+        val netTime = cloudStatus.currentNetTimeSec()
+        if (!cloudStatus.online || netTime <= 0L) {
+            return LicenseInfo(valid = false, error = "等待公网授时校验")
         }
+        val saved = prefs(ctx).getString(KEY_SIG, null) ?: return LicenseInfo(valid = false, error = "未激活")
+        val info = verifyToken(ctx, saved, netTime)
+        if (!info.valid) {
+            revokeLicense(ctx)
+            return info
+        }
+        val mc = getMachineCode(ctx).uppercase()
+        if (mc in cloudStatus.policy.revokedMachines) {
+            revokeLicense(ctx)
+            return LicenseInfo(valid = false, error = "本设备机器码已被管理员云端拉黑吊销")
+        }
+        if (info.nonce.isNotEmpty() && info.nonce.uppercase() in cloudStatus.policy.revokedNonces) {
+            revokeLicense(ctx)
+            return LicenseInfo(valid = false, error = "该卡密已被管理员云端吊销")
+        }
+        return info
+    }
+
+    fun activateWithCode(ctx: Context, licenseInput: String, cloudStatus: CloudStatus): LicenseInfo {
+        val netTime = cloudStatus.currentNetTimeSec()
+        if (!cloudStatus.online || netTime <= 0L) {
+            return LicenseInfo(valid = false, error = "公网时间未同步，拒绝离线激活")
+        }
+        val mc = getMachineCode(ctx).uppercase()
+        if (mc in cloudStatus.policy.revokedMachines) {
+            return LicenseInfo(valid = false, error = "本设备机器码已被管理员云端拉黑")
+        }
+        val clean = licenseInput.trim().replace("\n", "").replace(" ", "")
+        if (clean.length < 20) {
+            return LicenseInfo(valid = false, error = "注册码格式无效")
+        }
+        val info = verifyToken(ctx, clean, netTime)
+        if (!info.valid) return info
+        if (info.nonce.isNotEmpty() && info.nonce.uppercase() in cloudStatus.policy.revokedNonces) {
+            return LicenseInfo(valid = false, error = "该卡密已被管理员云端作废")
+        }
+        prefs(ctx).edit().putString(KEY_SIG, clean).apply()
+        return info
     }
 
     fun revokeLicense(ctx: Context) {
         prefs(ctx).edit().remove(KEY_SIG).apply()
     }
 
-    private fun verifyToken(ctx: Context, token: String): Result<Unit> {
+    private fun verifyToken(ctx: Context, token: String, netTimeSec: Long): LicenseInfo {
         if (token.startsWith("V1.")) {
             val parts = token.split(".")
-            if (parts.size != 3) return Result.failure(IllegalArgumentException("卡密格式错误"))
+            if (parts.size != 3) return LicenseInfo(error = "卡密格式错误")
             val payloadBytes = runCatching { Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP) }.getOrNull()
-                ?: return Result.failure(IllegalArgumentException("卡密载荷损坏"))
-            val payloadStr = String(payloadBytes, Charsets.UTF_8)
-            val fields = payloadStr.split("|")
+                ?: return LicenseInfo(error = "卡密载荷损坏")
+            val fields = String(payloadBytes, Charsets.UTF_8).split("|")
             if (fields.size < 3 || fields[0] != "OP12") {
-                return Result.failure(IllegalArgumentException("卡密标识无效"))
+                return LicenseInfo(error = "卡密标识无效")
             }
+            val nonce = fields[1].trim()
             val expSec = fields[2].toLongOrNull() ?: -1L
-            if (expSec < 0L) return Result.failure(IllegalArgumentException("有效期格式错误"))
-            if (expSec > 0L && (System.currentTimeMillis() / 1000L) > expSec) {
-                return Result.failure(IllegalArgumentException("该注册码已过期"))
+            if (expSec < 0L) return LicenseInfo(error = "有效期格式错误")
+            if (expSec > 0L && netTimeSec > expSec) {
+                return LicenseInfo(error = "该注册码已过期（公网时间核验）")
             }
-            return if (verifyRawOrDer(payloadBytes, parts[2], urlSafe = true)) {
-                Result.success(Unit)
-            } else {
-                Result.failure(IllegalArgumentException("ECDSA 验签失败，注册码无效"))
+            if (!verifyRawOrDer(payloadBytes, parts[2], urlSafe = true)) {
+                return LicenseInfo(error = "ECDSA 验签失败，注册码无效")
             }
+            val tier = if (expSec == 0L) "永久通用卡" else "限时通用卡"
+            return LicenseInfo(valid = true, tierLabel = tier, nonce = nonce, expSec = expSec, isMachineBound = false)
         }
 
-        return if (verifyRawOrDer(getMachineCode(ctx).toByteArray(Charsets.UTF_8), token, urlSafe = false)) {
-            Result.success(Unit)
+        val mc = getMachineCode(ctx)
+        return if (verifyRawOrDer(mc.toByteArray(Charsets.UTF_8), token, urlSafe = false)) {
+            LicenseInfo(valid = true, tierLabel = "一机一码永久授权", nonce = "", expSec = 0L, isMachineBound = true)
         } else {
-            Result.failure(IllegalArgumentException("ECDSA 公钥验签失败，注册码无效"))
+            LicenseInfo(error = "ECDSA 公钥验签失败，注册码无效")
         }
     }
 
     private fun verifyRawOrDer(data: ByteArray, sigB64: String, urlSafe: Boolean): Boolean {
         return runCatching {
-            val pubBytes = Base64.decode(PUB_KEY_B64, Base64.DEFAULT)
-            val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(pubBytes))
+            val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(decodePubKeyBytes()))
             val flags = if (urlSafe) (Base64.URL_SAFE or Base64.NO_WRAP) else Base64.DEFAULT
             val rawSig = Base64.decode(sigB64, flags)
             val derSig = if (rawSig.size == 64) rawP1363ToDer(rawSig) else rawSig
@@ -140,38 +279,88 @@ object LicenseGuard {
 }
 
 object CloudChecker {
-    suspend fun fetchRepoStatus(): CloudStatus = withContext(Dispatchers.IO) {
+    private const val POLICY_URL = "https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json"
+
+    suspend fun syncPolicyAndTime(): CloudStatus = withContext(Dispatchers.IO) {
         runCatching {
-            val url = URL("https://api.github.com/repos/ruibinxie67-svg/OP12-Governor-Pro/commits?per_page=1")
+            val url = URL("$POLICY_URL?t=${SystemClock.elapsedRealtime()}")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 6000
                 readTimeout = 6000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "OP12-Governor-Pro/3.2")
+                useCaches = false
+                setRequestProperty("Cache-Control", "no-cache")
+                setRequestProperty("User-Agent", "OP12-Governor-Pro/4.0")
             }
             val code = conn.responseCode
             if (code !in 200..299) {
-                return@runCatching CloudStatus(online = false, error = "HTTP $code")
+                return@runCatching CloudStatus(online = false, error = "云端策略连接失败 HTTP $code")
             }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val arr = JSONArray(body)
-            if (arr.length() == 0) {
-                return@runCatching CloudStatus(online = true, latestCommitMsg = "在线就绪")
+            var netSec = conn.date / 1000L
+            var timeSource = "GitHub CDN"
+            if (netSec <= 0L) {
+                netSec = fetchFallbackNetTimeSec()
+                timeSource = "Public HTTPS"
             }
-            val first = arr.getJSONObject(0)
-            val sha = first.optString("sha", "").take(7)
-            val commit = first.getJSONObject("commit")
-            val msg = commit.optString("message", "").lineSequence().firstOrNull() ?: ""
-            val date = commit.optJSONObject("author")?.optString("date", "")?.take(10) ?: ""
+            if (netSec <= 0L) {
+                return@runCatching CloudStatus(online = false, error = "无法获取公网权威时间")
+            }
+            val policy = parsePolicy(body)
             CloudStatus(
+                checking = false,
                 online = true,
-                latestCommitSha = sha,
-                latestCommitMsg = msg,
-                latestTime = date
+                netSyncTimeSec = netSec,
+                netSyncElapsedMs = SystemClock.elapsedRealtime(),
+                timeSource = timeSource,
+                policy = policy
             )
         }.getOrElse { e ->
             CloudStatus(online = false, error = e.message ?: "未检测到可用网络")
         }
+    }
+
+    private fun fetchFallbackNetTimeSec(): Long {
+        val probes = listOf("https://api.github.com", "https://www.google.com/generate_204")
+        for (p in probes) {
+            val sec = runCatching {
+                val c = (URL(p).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "HEAD"
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    useCaches = false
+                }
+                c.connect()
+                c.date / 1000L
+            }.getOrDefault(0L)
+            if (sec > 0L) return sec
+        }
+        return 0L
+    }
+
+    private fun parsePolicy(jsonText: String): CloudPolicy {
+        val obj = JSONObject(jsonText)
+        val machines = mutableSetOf<String>()
+        obj.optJSONArray("revokedMachines")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i).trim().uppercase().takeIf { it.isNotEmpty() }?.let { machines.add(it) }
+            }
+        }
+        val nonces = mutableSetOf<String>()
+        obj.optJSONArray("revokedNonces")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i).trim().uppercase().takeIf { it.isNotEmpty() }?.let { nonces.add(it) }
+            }
+        }
+        return CloudPolicy(
+            minVersionCode = obj.optInt("minVersionCode", 400),
+            latestVersionCode = obj.optInt("latestVersionCode", 400),
+            latestVersionName = obj.optString("latestVersionName", "4.0.0"),
+            updateUrl = obj.optString("updateUrl", "https://github.com/ruibinxie67-svg/OP12-Governor-Pro/actions"),
+            changelog = obj.optString("changelog", ""),
+            announcement = obj.optString("announcement", ""),
+            revokedMachines = machines,
+            revokedNonces = nonces
+        )
     }
 }
