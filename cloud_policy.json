@@ -9,9 +9,10 @@
   "maintenanceMsg": "",
   "revokedMachines": [],
   "revokedNonces": [
-    "BBCA95AD"
+    "BBCA95AD",
+    "D7598321"
   ],
-  "updatedAt": 1797353097,
+  "updatedAt": 1797353100,
   "telemetryUrl": "https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev\/",
   "updateEnabled": true
 }
