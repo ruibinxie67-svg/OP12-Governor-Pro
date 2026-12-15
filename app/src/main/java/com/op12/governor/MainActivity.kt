@@ -645,12 +645,10 @@ private fun MainCockpitApp(
         while (true) {
             delay(1000L)
             nowNetSec = cloudStatus.currentNetTimeSec()
-                        val threat = SecurityShield.detectThreat(ctx)
+            val threat = SecurityShield.detectThreat(ctx)
             if (threat != null) {
                 onLicenseInvalidated(threat)
                 break
-            }
-
             }
             if (licenseInfo.isExpiredAt(nowNetSec)) {
                 onLicenseInvalidated("授权已到期（公网时间实时核验），请重新输入注册码")
