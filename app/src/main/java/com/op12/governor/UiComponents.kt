@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,7 +36,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speed
@@ -58,7 +56,6 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -66,15 +63,13 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
-import kotlin.math.cos
-import kotlin.math.roundToInt
-import kotlin.math.sin
 
 val BgObsidian = Color(0xFF04070E)
 val TextBright = Color(0xFFF8FAFC)
@@ -157,64 +152,89 @@ fun GlassCard(
 
 @Composable
 fun TopBrandBar(
-    snapshot: TelemetrySnapshot
+    snapshot: TelemetrySnapshot,
+    licenseCountdown: String,
+    expiringSoon: Boolean
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .padding(horizontal = 14.dp, vertical = 6.dp)
             .clip(RoundedCornerShape(22.dp))
-            .background(Color(0xFF0E1729).copy(alpha = 0.78f))
+            .background(Color(0xFF0E1729).copy(alpha = 0.80f))
             .border(
                 1.dp,
                 Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.32f), Color.White.copy(alpha = 0.08f))),
                 RoundedCornerShape(22.dp)
             )
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(CircleShape)
-                .background(Brush.linearGradient(listOf(CyanNeon.copy(alpha = 0.35f), VioletNeon.copy(alpha = 0.35f))))
-                .border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Rounded.Bolt, contentDescription = "OP12", tint = TextBright, modifier = Modifier.size(19.dp))
-        }
-        Spacer(Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text("OP12 Governor Pro", fontSize = 15.5.sp, fontWeight = FontWeight.ExtraBold, color = TextBright)
-            Text(
-                "${snapshot.model} · Android ${snapshot.androidVer} · ${snapshot.selinux}",
-                fontSize = 11.sp,
-                color = TextDim,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        val pillCol = when {
-            !snapshot.rootGranted -> RoseNeon
-            snapshot.safeMode -> AmberNeon
-            else -> MintNeon
-        }
-        val pillTxt = when {
-            !snapshot.rootGranted -> "未授权 Root"
-            snapshot.safeMode -> "安全模式锁定"
-            else -> "Root 直连"
-        }
         Row(
-            modifier = Modifier
-                .clip(CircleShape)
-                .background(pillCol.copy(alpha = 0.16f))
-                .border(1.dp, pillCol.copy(alpha = 0.50f), CircleShape)
-                .padding(horizontal = 10.dp, vertical = 5.dp),
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(pillCol))
-            Spacer(Modifier.width(6.dp))
-            Text(pillTxt, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pillCol)
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(Brush.linearGradient(listOf(CyanNeon.copy(alpha = 0.35f), VioletNeon.copy(alpha = 0.35f))))
+                    .border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.Bolt, contentDescription = "OP12", tint = TextBright, modifier = Modifier.size(19.dp))
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("OP12 Governor Pro v4.0", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = TextBright)
+                Text(
+                    "${snapshot.model} · Android ${snapshot.androidVer} · ${snapshot.selinux}",
+                    fontSize = 10.5.sp,
+                    color = TextDim,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            val pillCol = when {
+                !snapshot.rootGranted -> RoseNeon
+                snapshot.safeMode -> AmberNeon
+                else -> MintNeon
+            }
+            val pillTxt = when {
+                !snapshot.rootGranted -> "未授权 Root"
+                snapshot.safeMode -> "安全模式锁定"
+                else -> "Root 直连"
+            }
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(pillCol.copy(alpha = 0.16f))
+                    .border(1.dp, pillCol.copy(alpha = 0.50f), CircleShape)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(pillCol))
+                Spacer(Modifier.width(6.dp))
+                Text(pillTxt, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = pillCol)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "内核 ${snapshot.kernelVer.ifEmpty { "--" }} · 运行 ${snapshot.uptimeStr}",
+                fontSize = 10.sp,
+                color = TextDim
+            )
+            Text(
+                licenseCountdown,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                color = if (expiringSoon) AmberNeon else CyanNeon
+            )
         }
     }
 }
@@ -317,6 +337,72 @@ private fun MiniStatPill(modifier: Modifier = Modifier, label: String, value: St
     ) {
         Text(label, fontSize = 10.sp, color = TextDim, maxLines = 1)
         Text(value, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, color = TextBright, maxLines = 1)
+    }
+}
+
+@Composable
+fun MemoryAndKernelCard(snapshot: TelemetrySnapshot) {
+    val ramFrac = if (snapshot.memTotalMb > 0) (snapshot.memUsedMb.toFloat() / snapshot.memTotalMb.toFloat()).coerceIn(0f, 1f) else 0f
+    val swapFrac = if (snapshot.swapTotalMb > 0) (snapshot.swapUsedMb.toFloat() / snapshot.swapTotalMb.toFloat()).coerceIn(0f, 1f) else 0f
+    GlassCard {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("内存 / ZRAM 与网络栈", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+            Text("TCP: ${snapshot.tcpCc}", fontSize = 11.sp, color = MintNeon, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("物理内存 RAM", fontSize = 11.5.sp, color = TextSub)
+            Text("${snapshot.memUsedMb} / ${snapshot.memTotalMb} MB (${snapshot.memPct}%)", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = VioletNeon)
+        }
+        Spacer(Modifier.height(4.dp))
+        Box(Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.10f))) {
+            Box(Modifier.fillMaxWidth(ramFrac).height(6.dp).clip(CircleShape).background(VioletNeon))
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("ZRAM / Swap 交换区", fontSize = 11.5.sp, color = TextSub)
+            Text("${snapshot.swapUsedMb} / ${snapshot.swapTotalMb} MB", fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = CyanNeon)
+        }
+        Spacer(Modifier.height(4.dp))
+        Box(Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.10f))) {
+            Box(Modifier.fillMaxWidth(swapFrac).height(6.dp).clip(CircleShape).background(CyanNeon))
+        }
+    }
+}
+
+@Composable
+fun TopProcessesCard(snapshot: TelemetrySnapshot) {
+    if (snapshot.topProcs.isEmpty()) return
+    GlassCard {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Top 5 高耗能进程实时追踪", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+            Text("PID / CPU%", fontSize = 11.sp, color = TextDim)
+        }
+        Spacer(Modifier.height(10.dp))
+        snapshot.topProcs.forEachIndexed { idx, proc ->
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "${proc.pid} · ${proc.name}",
+                    fontSize = 11.5.sp,
+                    color = TextSub,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "${proc.cpuPct}%",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (idx == 0) AmberNeon else CyanNeon
+                )
+            }
+        }
     }
 }
 
@@ -508,9 +594,9 @@ fun OnboardingOverlay(onFinish: () -> Unit) {
     val pagerState = rememberPagerState(pageCount = { 3 })
 
     val pages = listOf(
-        Triple(Icons.Rounded.Bolt, "原生长驻 Root 引擎", "彻底告别 WebView 发热与频繁派生进程。单条长驻管道直连内核，毫秒级响应，120Hz 丝滑零卡顿。"),
-        Triple(Icons.Rounded.Tune, "一加 12 全栈硬件调度", "专为骁龙 8 Gen 3 四簇拓扑、Adreno 750 三通道调频、UAG/WALT 调度延迟与 UFS 闪存优化打造。"),
-        Triple(Icons.Rounded.VerifiedUser, "非对称一机一码保护", "内置 ECDSA-P256 硬件验签与强制联网准入，自动备份出厂参数，安全模式随时兜底。")
+        Triple(Icons.Rounded.Bolt, "原生长驻 Root 引擎", "单条长驻管道直连内核，毫秒级响应，120Hz 丝滑零卡顿，新增内存、ZRAM 与 Top 进程实时追踪。"),
+        Triple(Icons.Rounded.Tune, "一加 12 全栈硬件调度", "专为骁龙 8 Gen 3 四簇拓扑、Adreno 750 三通道调频、UAG/WALT 延迟、TCP BBR 与 UFS 闪存优化打造。"),
+        Triple(Icons.Rounded.VerifiedUser, "公网授时与云端护航", "ECDSA-P256 非对称验签叠加公网服务器授时，防改系统时间破解，支持云端吊销拉黑与强制更新。")
     )
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -586,7 +672,7 @@ fun OnboardingOverlay(onFinish: () -> Unit) {
                 ) {
                     Icon(Icons.Rounded.RocketLaunch, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text(if (pagerState.currentPage < 2) "下一步" else "进入授权门禁", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
+                    Text(if (pagerState.currentPage < 2) "下一步" else "立即开启驾驶舱", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold)
                 }
             }
         }
