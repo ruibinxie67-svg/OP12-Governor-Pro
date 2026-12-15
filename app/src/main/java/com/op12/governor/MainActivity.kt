@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -144,6 +145,21 @@ fun OP12GovernorRoot() {
             cloudStatus = status
             if (status.online) {
                 licenseInfo = LicenseGuard.inspectSavedLicense(ctx, status)
+            }
+            // Silent automatic background check every 45s (no user button needed)
+            while (true) {
+                delay(45_000L)
+                val next = CloudChecker.syncPolicyAndTime()
+                if (next.online) {
+                    cloudStatus = next
+                    if (licenseInfo.valid) {
+                        val checked = LicenseGuard.inspectSavedLicense(ctx, next)
+                        if (!checked.valid) {
+                            expiredNotice = checked.error
+                            licenseInfo = checked
+                        }
+                    }
+                }
             }
         }
         delay(850)
@@ -419,13 +435,13 @@ private fun SecurityAndNetGateScreen(
                         )
                     }
                     cloudStatus.checking -> {
-                        Text("正在同步公网权威时间与云端策略，请稍候...", fontSize = 13.sp, color = CyanNeon)
+                        Text("正在安全校验，请稍候...", fontSize = 13.sp, color = CyanNeon)
                     }
                     !cloudStatus.online -> {
-                        Text("公网时间 / 策略校验失败", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = RoseNeon)
+                        Text("网络连接失败", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = RoseNeon)
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "本软件已开启无网络禁止进入保护（${cloudStatus.error}）。请开启网络后重试。",
+                            "当前未检测到可用网络，请开启移动数据或 Wi-Fi 后重试。",
                             fontSize = 12.sp,
                             color = TextSub
                         )
@@ -532,7 +548,7 @@ private fun SecurityAndNetGateScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MintNeon, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("公网授时已锚定（${cloudStatus.timeSource}）· 请在 10 秒内输入注册码", fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
+                            Text("安全校验已通过 · 请在 10 秒内输入激活码", fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
                         }
                         Spacer(Modifier.height(10.dp))
                         Row(
@@ -543,7 +559,7 @@ private fun SecurityAndNetGateScreen(
                                 .border(1.dp, CyanNeon.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    clipboard.setText(AnnotatedString(LicenseGuard.buildDeviceApplyCode(ctx)))
+                                    clipboard.setText(AnnotatedString(LicenseGuard.buildDeviceApplyCode(ctx, Build.SOC_MODEL, Build.HARDWARE, System.getProperty("os.version") ?: "")))
                                     errorMsg = "已复制设备特征与机器码 (DEV1)"
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -551,7 +567,7 @@ private fun SecurityAndNetGateScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("点击复制设备申请串与机器码（发给管理员建档）", fontSize = 10.sp, color = TextDim)
+                                Text("本机多维硬件机器码（通用卡密可不填）", fontSize = 10.sp, color = TextDim)
                                 Text(machineCode, fontSize = 12.5.sp, fontWeight = FontWeight.Black, fontFamily = FontFamily.Monospace, color = CyanNeon)
                             }
                             Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = TextSub, modifier = Modifier.size(17.dp))
@@ -674,8 +690,8 @@ private fun MainCockpitApp(
         }
     }
 
-    val countdownText = licenseInfo.formatRemaining(nowNetSec)
-    val expiringSoon = licenseInfo.expSec > 0L && (licenseInfo.expSec - nowNetSec) in 1L..300L
+    val countdownText = LicenseGuard.formatCountdown(licenseInfo, nowNetSec)
+    val expiringSoon = !licenseInfo.permanent && licenseInfo.expiresAtSec > 0L && (licenseInfo.expiresAtSec - nowNetSec) in 1L..300L
 
     Box(modifier = Modifier.fillMaxSize()) {
         AuroraLiquidBackground()
@@ -1436,25 +1452,17 @@ private fun GuardScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MintNeon, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("授权详情与公网校对", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                        Text("授权状态", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
                     }
                     Text(licenseInfo.tierLabel, fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(countdownText, fontSize = 13.5.sp, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace, color = AmberNeon)
                 Spacer(Modifier.height(4.dp))
-                Text("机器码: $machineCode", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = CyanNeon)
-                if (licenseInfo.nonce.isNotEmpty()) {
-                    Text("卡密序列号 (Nonce): ${licenseInfo.nonce}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = TextSub)
-                }
-                Text("公网时间源: ${cloudStatus.timeSource} · 本地版本 v${BuildConfig.VERSION_NAME} (云端最新 v${cloudStatus.policy.latestVersionName})", fontSize = 10.5.sp, color = TextDim)
+                Text("设备码: $machineCode", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = CyanNeon)
+                Text("当前版本: v${BuildConfig.VERSION_NAME} · 云端自动同步中", fontSize = 10.5.sp, color = TextDim)
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onRefreshCloud,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = CyanNeon.copy(alpha = 0.22f), contentColor = CyanNeon)
-                    ) { Text("刷新云端策略", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
                     Button(
                         onClick = onReplayOnboarding,
                         modifier = Modifier.weight(1f),
@@ -1493,13 +1501,8 @@ private fun GuardScreen(
         }
         item {
             GlassCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("安全兜底与黑盒日志", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                    TextButton(
-                        onClick = onRefreshLogs,
-                        colors = ButtonDefaults.textButtonColors(contentColor = CyanNeon)
-                    ) { Text("刷新日志", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-                }
+                Text("安全兜底保护", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = onRestoreStock,
@@ -1517,18 +1520,7 @@ private fun GuardScreen(
                     onClick = onCopyDiag,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.12f), contentColor = TextBright)
-                ) { Text("复制完整诊断报告", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-                Spacer(Modifier.height(8.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
-                        .padding(10.dp)
-                ) {
-                    Text(logText, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = TextSub)
-                }
+                ) { Text("复制设备硬件信息", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
         }
     }
