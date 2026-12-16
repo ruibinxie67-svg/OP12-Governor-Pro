@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.content.Context
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -290,7 +292,7 @@ private fun SplashStage() {
                     .border(1.5.dp, CyanNeon.copy(alpha = 0.75f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Bolt, contentDescription = null, tint = TextBright, modifier = Modifier.size(44.dp))
+                Op12VectorArt.BrandLogoMark(palette = Op12Tokens.DarkPalette, modifier = Modifier.size(52.dp))
             }
             Spacer(Modifier.height(18.dp))
             Text("OP12 Governor Pro", fontSize = 24.sp, fontWeight = FontWeight.Black, color = TextBright)
@@ -593,6 +595,7 @@ private fun SecurityAndNetGateScreen(
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     clipboard.setText(AnnotatedString(LicenseGuard.buildDeviceApplyCode(ctx, Build.SOC_MODEL, Build.HARDWARE, System.getProperty("os.version") ?: "")))
+                                    CommercialFunnelTracker.track(ctx, ClientFunnelEvent.COPY_MACHINE_CODE, machineCode)
                                     errorMsg = "已复制设备特征与机器码 (DEV1)"
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -636,8 +639,10 @@ private fun SecurityAndNetGateScreen(
                         Button(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                CommercialFunnelTracker.track(ctx, ClientFunnelEvent.ACTIVATE_ATTEMPT, machineCode)
                                 val res = LicenseGuard.activateWithCode(ctx, licenseInput, cloudStatus)
                                 if (res.valid) {
+                                    CommercialFunnelTracker.track(ctx, ClientFunnelEvent.ACTIVATE_SUCCESS, res.tierLabel)
                                     val cached = LicenseGuard.getCachedTelemetry(ctx)
                                     val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
                                     val tKey = cloudStatus.policy.telemetryAnonKey.ifBlank { cached.second }
@@ -656,6 +661,7 @@ private fun SecurityAndNetGateScreen(
                                         onActivated(res)
                                     }
                                 } else {
+                                    CommercialFunnelTracker.track(ctx, ClientFunnelEvent.ACTIVATE_FAIL, res.error)
                                     errorMsg = res.error
                                 }
                             },
@@ -705,16 +711,19 @@ private fun MainCockpitApp(
         }
     }
 
-    // Real-time 8s online heartbeat to Upstash/Gitee sync endpoint (restarts immediately when telemetryUrl updates)
+    // Adaptive commercial heartbeat (battery + daily quota budget aware)
     LaunchedEffect(licenseInfo.valid, licenseInfo.nonce, cloudStatus.policy.telemetryUrl, cloudStatus.policy.telemetryAnonKey) {
         val mc = LicenseGuard.getMachineCode(ctx)
         val cached = LicenseGuard.getCachedTelemetry(ctx)
         val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
         val tKey = cloudStatus.policy.telemetryAnonKey.ifBlank { cached.second }
+        val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         while (true) {
             if (tUrl.isNotBlank() && licenseInfo.valid) {
                 CloudChecker.reportActivation(tUrl, tKey, licenseInfo, mc)
-                delay(8_000L)
+                QuotaBudgetManager.recordRequest(ctx, savedBy304 = false)
+                val battPct = runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100 }.getOrDefault(100)
+                delay(QuotaBudgetManager.recommendedHeartbeatMs(ctx, battPct))
             } else {
                 delay(2_000L)
             }
@@ -760,6 +769,9 @@ private fun MainCockpitApp(
     val effExpSec = licenseInfo.effectiveExpSec(cloudStatus.policy, myMc)
     val countdownText = licenseInfo.formatRemaining(nowNetSec, cloudStatus.policy, myMc)
     val expiringSoon = licenseInfo.expSec > 0L && (licenseInfo.expSec - nowNetSec) in 1L..300L
+    LaunchedEffect(expiringSoon) {
+        if (expiringSoon) CommercialFunnelTracker.track(ctx, ClientFunnelEvent.RENEW_REMINDER_SHOWN, countdownText)
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         AuroraLiquidBackground()
@@ -1024,6 +1036,8 @@ private fun MainCockpitApp(
                                 appendLine("Temps: CPU=${snapshot.cpuTempC}C GPU=${snapshot.gpuTempC}C Batt=${snapshot.battTempC}C")
                                 appendLine("Battery: ${snapshot.battMa}mA ${snapshot.battVoltV}V ${snapshot.battWatts}W SOH=${snapshot.battSoh}%")
                                 appendLine("License: ${licenseInfo.tierLabel} | $countdownText | Nonce=${licenseInfo.nonce}")
+                                val (dq, d304) = QuotaBudgetManager.quotaSummary(ctx)
+                                appendLine("Quota: req=$dq saved304=$d304 | OfflineQueue=${OfflineSyncQueue.pendingItems(ctx).size} | Funnel=${CommercialFunnelTracker.exportFunnelDigest(ctx)}")
                                 snapshot.clusters.forEach {
                                     appendLine("${it.name}: cur=${it.curKhz} min=${it.minKhz} max=${it.maxKhz} gov=${it.gov}")
                                 }
@@ -1197,6 +1211,7 @@ private fun TuningScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     val expandedState = remember { mutableStateMapOf<String, Boolean>() }
+
     LazyColumn(
         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1657,6 +1672,82 @@ private fun GuardScreen(
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.12f), contentColor = TextBright)
                 ) { Text("复制设备硬件信息", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+            }
+        }
+        item {
+            val guardCtx = LocalContext.current
+            var useLightCard by remember { mutableStateOf(false) }
+            val activePalette = if (useLightCard) Op12Tokens.LightPalette else Op12Tokens.DarkPalette
+            val (reqUsed, saved304) = remember(cloudStatus.syncLatencyMs, countdownText) {
+                QuotaBudgetManager.quotaSummary(guardCtx)
+            }
+            val pendingOffline = remember(cloudStatus.online, countdownText) {
+                OfflineSyncQueue.pendingItems(guardCtx).size
+            }
+            val funnelDigest = remember(countdownText) {
+                CommercialFunnelTracker.exportFunnelDigest(guardCtx)
+            }
+            val bm = remember { guardCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager }
+            val battPct = remember(snapshot.battVoltV) {
+                runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100 }.getOrDefault(100)
+            }
+            val hbSec = QuotaBudgetManager.recommendedHeartbeatMs(guardCtx, battPct) / 1000L
+            LiquidGlassCard(
+                palette = activePalette,
+                glowAccent = activePalette.accentCyan
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Op12VectorArt.BrandLogoMark(palette = activePalette, modifier = Modifier.size(30.dp))
+                        Column {
+                            Text("商业可靠性与额度看板", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = activePalette.textPrimary)
+                            Text("自适应心跳 ${hbSec}s · 漏斗摘要 $funnelDigest", fontSize = 10.5.sp, color = activePalette.textMuted)
+                        }
+                    }
+                    StatusPillBadge(
+                        label = if (cloudStatus.online) "在线" else "离线",
+                        accent = if (cloudStatus.online) activePalette.accentMint else activePalette.accentRose,
+                        palette = activePalette,
+                        pulse = cloudStatus.online
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                AdaptiveTwoPaneLayout(
+                    pane1 = {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("今日云端请求", fontSize = 12.sp, color = activePalette.textSecondary)
+                            Text("$reqUsed 次 (304 省 $saved304)", style = Op12Tokens.TabularMetricStyle.copy(fontSize = 12.sp, color = activePalette.accentCyan))
+                        }
+                    },
+                    pane2 = {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("离线待补发队列", fontSize = 12.sp, color = activePalette.textSecondary)
+                            Text("$pendingOffline 条 · 通道 ${CloudCircuitRegistry.snapshotAll().size}", style = Op12Tokens.TabularMetricStyle.copy(fontSize = 12.sp, color = if (pendingOffline == 0) activePalette.accentMint else activePalette.accentAmber))
+                        }
+                    }
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CommercialActionButton(
+                        text = if (useLightCard) "切换深色质感" else "预览浅色质感",
+                        palette = activePalette,
+                        modifier = Modifier.weight(1f),
+                        onClick = { useLightCard = !useLightCard }
+                    )
+                    CommercialActionButton(
+                        text = "续费与诊断",
+                        palette = activePalette,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            CommercialFunnelTracker.track(guardCtx, ClientFunnelEvent.RENEW_CLICK, countdownText)
+                            onCopyDiag()
+                        }
+                    )
+                }
             }
         }
     }
