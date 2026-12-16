@@ -721,6 +721,9 @@ private fun MainCockpitApp(
         while (true) {
             if (tUrl.isNotBlank() && licenseInfo.valid) {
                 CloudChecker.reportActivation(tUrl, tKey, licenseInfo, mc)
+                if (OfflineSyncQueue.pendingItems(ctx).isNotEmpty()) {
+                    OfflineQueueAutoReplay.flushPending(ctx, tUrl, tKey, licenseInfo, mc)
+                }
                 QuotaBudgetManager.recordRequest(ctx, savedBy304 = false)
                 val battPct = runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100 }.getOrDefault(100)
                 delay(QuotaBudgetManager.recommendedHeartbeatMs(ctx, battPct))
@@ -1037,7 +1040,7 @@ private fun MainCockpitApp(
                                 appendLine("Battery: ${snapshot.battMa}mA ${snapshot.battVoltV}V ${snapshot.battWatts}W SOH=${snapshot.battSoh}%")
                                 appendLine("License: ${licenseInfo.tierLabel} | $countdownText | Nonce=${licenseInfo.nonce}")
                                 val (dq, d304) = QuotaBudgetManager.quotaSummary(ctx)
-                                appendLine("Quota: req=$dq saved304=$d304 | OfflineQueue=${OfflineSyncQueue.pendingItems(ctx).size} | Funnel=${CommercialFunnelTracker.exportFunnelDigest(ctx)}")
+                                appendLine("Quota: req=$dq saved304=$d304 | OfflineQueue=${OfflineSyncQueue.pendingItems(ctx).size} | SelfHeal=${CloudFaultSimulator.runSelfHealingCheck()} | Whitelist=${cloudStatus.policy.whitelistMachines.size} | Funnel=${CommercialFunnelTracker.exportFunnelDigest(ctx)}")
                                 snapshot.clusters.forEach {
                                     appendLine("${it.name}: cur=${it.curKhz} min=${it.minKhz} max=${it.maxKhz} gov=${it.gov}")
                                 }
@@ -1692,6 +1695,9 @@ private fun GuardScreen(
                 runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100 }.getOrDefault(100)
             }
             val hbSec = QuotaBudgetManager.recommendedHeartbeatMs(guardCtx, battPct) / 1000L
+            val selfHealDiag = remember(cloudStatus.syncLatencyMs) { CloudFaultSimulator.runSelfHealingCheck() }
+            var replayHint by remember { mutableStateOf("") }
+            val guardScope = rememberCoroutineScope()
             LiquidGlassCard(
                 palette = activePalette,
                 glowAccent = activePalette.accentCyan
@@ -1705,7 +1711,7 @@ private fun GuardScreen(
                         Op12VectorArt.BrandLogoMark(palette = activePalette, modifier = Modifier.size(30.dp))
                         Column {
                             Text("商业可靠性与额度看板", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = activePalette.textPrimary)
-                            Text("自适应心跳 ${hbSec}s · 漏斗摘要 $funnelDigest", fontSize = 10.5.sp, color = activePalette.textMuted)
+                            Text("自适应心跳 ${hbSec}s · $selfHealDiag · 漏斗 $funnelDigest", fontSize = 10.5.sp, color = activePalette.textMuted)
                         }
                     }
                     StatusPillBadge(
@@ -1739,14 +1745,28 @@ private fun GuardScreen(
                         onClick = { useLightCard = !useLightCard }
                     )
                     CommercialActionButton(
-                        text = "续费与诊断",
+                        text = if (pendingOffline > 0) "补发($pendingOffline)并诊断" else "续费与诊断",
                         palette = activePalette,
                         modifier = Modifier.weight(1f),
                         onClick = {
                             CommercialFunnelTracker.track(guardCtx, ClientFunnelEvent.RENEW_CLICK, countdownText)
+                            if (pendingOffline > 0) {
+                                guardScope.launch {
+                                    val cached = LicenseGuard.getCachedTelemetry(guardCtx)
+                                    val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
+                                    val tKey = cloudStatus.policy.telemetryAnonKey.ifBlank { cached.second }
+                                    val mc = LicenseGuard.getMachineCode(guardCtx)
+                                    val flushed = OfflineQueueAutoReplay.flushPending(guardCtx, tUrl, tKey, licenseInfo, mc)
+                                    replayHint = "已自动补发 $flushed 条离线记录"
+                                }
+                            }
                             onCopyDiag()
                         }
                     )
+                }
+                if (replayHint.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(replayHint, fontSize = 11.sp, color = activePalette.accentMint)
                 }
             }
         }
