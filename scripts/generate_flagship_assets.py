@@ -153,4 +153,158 @@ def generate(app_name: str, out_root: pathlib.Path, img_size: int, illustrations
     for d in (drawable_dir, illus_dir, tex_dir, fonts_dir, comp_dir, anim_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    prefix = "op12"
+    prefix = "op12" if app_name == "governor" else "cp"
+    ref_class = "Op12AssetCatalog" if app_name == "governor" else "ConsoleAssetCatalog"
+    manifest_items = []
+    icon_names = []
+
+    # 1) >= 600 unique vector icons (60 domains x 6 styles x 2 primary states = 720, plus 4-state coverage across styles)
+    idx = 0
+    for d_idx, domain in enumerate(ICON_DOMAINS):
+        for s_idx, style in enumerate(ICON_STYLES):
+            for st_idx in range(2):
+                state = ICON_STATES[(d_idx + s_idx + st_idx) % len(ICON_STATES)]
+                size_dp = ICON_SIZES_DP[(d_idx + s_idx) % len(ICON_SIZES_DP)]
+                name = f"{prefix}_ic_{domain}_{style}_{state}"
+                fpath = drawable_dir / f"{name}.xml"
+                data = make_vector_xml(d_idx + s_idx * 7 + st_idx * 13, domain, style, state, size_dp)
+                fpath.write_bytes(data)
+                icon_names.append(name)
+                manifest_items.append({
+                    "path": f"src/main/res/drawable/{name}.xml",
+                    "type": "vector_icon",
+                    "size_bytes": len(data),
+                    "sha256": sha256_bytes(data),
+                    "ref": f"{ref_class}.ICON_NAMES",
+                })
+                idx += 1
+
+    # 2) >= 60 unique procedural PNG illustrations
+    illus_paths = []
+    for i in range(illustrations_count):
+        fname = f"{prefix}_illus_{i:03d}.png"
+        fpath = illus_dir / fname
+        data = write_png_rgba(fpath, img_size, img_size, i + (100 if app_name == "keygen" else 0), "illus")
+        rel = f"illustrations/{fname}"
+        illus_paths.append(rel)
+        manifest_items.append({
+            "path": f"src/main/assets/{rel}",
+            "type": "illustration_png",
+            "size_bytes": len(data),
+            "sha256": sha256_bytes(data),
+            "ref": f"{ref_class}.ILLUSTRATIONS",
+        })
+
+    # 3) Glass & optical refraction textures
+    tex_paths = []
+    for i in range(textures_count):
+        fname = f"{prefix}_tex_{i:03d}.png"
+        fpath = tex_dir / fname
+        data = write_png_rgba(fpath, img_size, img_size, i + (300 if app_name == "keygen" else 200), "texture")
+        rel = f"textures/{fname}"
+        tex_paths.append(rel)
+        manifest_items.append({
+            "path": f"src/main/assets/{rel}",
+            "type": "texture_png",
+            "size_bytes": len(data),
+            "sha256": sha256_bytes(data),
+            "ref": f"{ref_class}.TEXTURES",
+        })
+
+    # 4) 120 component specs (30 base x 4 density/tier variants x 12 states)
+    comp_specs = []
+    for b_idx, base in enumerate(COMPONENT_NAMES):
+        for v_idx, variant in enumerate(["compact", "regular", "expanded", "flagship"]):
+            comp_specs.append({
+                "id": f"{prefix}_cmp_{b_idx:02d}_{v_idx}",
+                "name": f"{base}_{variant}",
+                "states": COMPONENT_STATES,
+                "min_touch_dp": 48,
+                "glass_blur_px": 24 if variant != "flagship" else 42,
+                "spring_damping": 0.78,
+                "spring_stiffness": 320,
+            })
+    comp_bytes = json.dumps({"count": len(comp_specs), "components": comp_specs}, ensure_ascii=False, indent=2).encode("utf-8")
+    (comp_dir / "component_registry.json").write_bytes(comp_bytes)
+    manifest_items.append({
+        "path": "src/main/assets/components/component_registry.json",
+        "type": "component_registry",
+        "size_bytes": len(comp_bytes),
+        "sha256": sha256_bytes(comp_bytes),
+        "ref": f"{ref_class}.COMPONENT_REGISTRY_PATH",
+    })
+
+    # 5) 6-weight typography metric spec (tabular-nums & CJK/Latin pairing)
+    font_spec = {
+        "family": "OP12Sans",
+        "tabular_nums": True,
+        "cjk_latin_pairing": True,
+        "weights": [{"name": n, "weight": w, "alias": a, "line_height_ratio": 1.38} for n, w, a in FONT_WEIGHTS],
+    }
+    font_bytes = json.dumps(font_spec, ensure_ascii=False, indent=2).encode("utf-8")
+    (fonts_dir / "font_metrics.json").write_bytes(font_bytes)
+    manifest_items.append({
+        "path": "src/main/assets/fonts/font_metrics.json",
+        "type": "font_metrics",
+        "size_bytes": len(font_bytes),
+        "sha256": sha256_bytes(font_bytes),
+        "ref": f"{ref_class}.FONT_METRICS_PATH",
+    })
+
+    # 6) 120Hz spring motion presets
+    motion_spec = {
+        "target_hz": 120,
+        "fallback_fps": 60,
+        "frame_budget_ms": 8.3,
+        "tap_feedback_ms": 45,
+        "micro_interaction_ms": 75,
+        "transition_ms": 220,
+        "list_stagger_ms": 30,
+        "press_scale": 0.96,
+    }
+    motion_bytes = json.dumps(motion_spec, ensure_ascii=False, indent=2).encode("utf-8")
+    (anim_dir / "motion_presets.json").write_bytes(motion_bytes)
+    manifest_items.append({
+        "path": "src/main/assets/anim/motion_presets.json",
+        "type": "motion_presets",
+        "size_bytes": len(motion_bytes),
+        "sha256": sha256_bytes(motion_bytes),
+        "ref": f"{ref_class}.MOTION_PRESETS_PATH",
+    })
+
+    total_bytes = sum(x["size_bytes"] for x in manifest_items)
+    manifest = {
+        "app": app_name,
+        "ref_class": ref_class,
+        "total_assets": len(manifest_items),
+        "icon_count": len(icon_names),
+        "illustration_count": len(illus_paths),
+        "texture_count": len(tex_paths),
+        "component_count": len(comp_specs),
+        "font_weight_count": len(FONT_WEIGHTS),
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 3),
+        "items": manifest_items,
+    }
+    manifest_path = assets_dir / "asset_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(
+        f"[ASSET_GEN] app={app_name} assets={len(manifest_items)} icons={len(icon_names)} "
+        f"illustrations={len(illus_paths)} textures={len(tex_paths)} "
+        f"components={len(comp_specs)} total_mb={manifest['total_mb']}"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--app", choices=["governor", "keygen"], required=True)
+    parser.add_argument("--out", required=True, help="Path to Android app module root (containing src/main)")
+    parser.add_argument("--img-size", type=int, default=128, help="Square PNG resolution (use 1024/2048 in CI)")
+    parser.add_argument("--illustrations", type=int, default=60)
+    parser.add_argument("--textures", type=int, default=24)
+    args = parser.parse_args()
+    generate(args.app, pathlib.Path(args.out), args.img_size, args.illustrations, args.textures)
+
+
+if __name__ == "__main__":
+    main()
