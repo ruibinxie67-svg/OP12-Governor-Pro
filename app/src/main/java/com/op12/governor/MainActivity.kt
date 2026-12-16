@@ -183,9 +183,12 @@ fun OP12GovernorRoot() {
             if (status.online) {
                 licenseInfo = LicenseGuard.inspectSavedLicense(ctx, status)
             }
-            // Silent automatic background check every 1s (sticky mirror, non-overlapping)
+            // Adaptive background policy check (12s-30s via QuotaBudgetManager, stops 1s request storm)
             while (true) {
-                delay(1_000L)
+                val bmPoll = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                val pctPoll = runCatching { bmPoll?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100 }.getOrDefault(100)
+                val waitMs = DualTrackPollScheduler.nextDelayMs(ctx, pctPoll)
+                delay(waitMs)
                 val next = CloudChecker.syncPolicyAndTime(ctx)
                 if (next.online) {
                     cloudStatus = next
@@ -204,7 +207,7 @@ fun OP12GovernorRoot() {
     val gateReady = threatMsg == null &&
         cloudStatus.online &&
         !cloudStatus.policy.maintenanceMode &&
-        !cloudStatus.forceUpdateRequired() &&
+        !cloudStatus.forceUpdateRequiredFor(LicenseGuard.getMachineCode(ctx)) &&
         licenseInfo.valid &&
         !licenseInfo.isExpiredAt(cloudStatus.currentNetTimeSec(), cloudStatus.policy, LicenseGuard.getMachineCode(ctx))
 
@@ -233,7 +236,11 @@ fun OP12GovernorRoot() {
                     scope.launch {
                         threatMsg = SecurityShield.detectThreat(ctx)
                         cloudStatus = CloudStatus(checking = true)
+                        DualTrackPollScheduler.boostControlTrack(20_000L)
                         val next = CloudChecker.syncPolicyAndTime(ctx)
+                        if (next.online) {
+                            LocalVaultDao.saveCloudPolicyCache(ctx, "latest", null, next.policy.latestVersionName)
+                        }
                         cloudStatus = next
                         if (next.online) {
                             licenseInfo = LicenseGuard.inspectSavedLicense(ctx, next)
@@ -328,7 +335,7 @@ private fun SecurityAndNetGateScreen(
     }
 
     val inMaintenance = cloudStatus.online && cloudStatus.policy.maintenanceMode
-    val needUpdate = cloudStatus.forceUpdateRequired()
+    val needUpdate = cloudStatus.forceUpdateRequiredFor(machineCode)
     val countdownActive = threatMsg == null && cloudStatus.online && !inMaintenance && !needUpdate && !licenseInfo.valid
     var otaDownloading by remember { mutableStateOf(false) }
     var otaProgress by remember { mutableIntStateOf(0) }
@@ -646,19 +653,20 @@ private fun SecurityAndNetGateScreen(
                                     val cached = LicenseGuard.getCachedTelemetry(ctx)
                                     val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
                                     val tKey = cloudStatus.policy.telemetryAnonKey.ifBlank { cached.second }
+                                    LocalVaultDb.appendLog(ctx, "INFO", "ACTIVATE", "本地ECDSA验签通过 tier=${res.tierLabel}")
+                                    errorMsg = ""
+                                    // Enter main UI immediately on verified token; enforce cloud bind check asynchronously with rollback on conflict
+                                    onActivated(res)
                                     if (tUrl.isNotBlank()) {
                                         otaScope.launch {
                                             val claimRes = CloudChecker.claimCard(tUrl, tKey, res.nonce, machineCode)
                                             if (claimRes.isFailure) {
                                                 LicenseGuard.revokeLicense(ctx)
-                                                errorMsg = claimRes.exceptionOrNull()?.message ?: "该卡密已绑定其他设备"
+                                                LocalVaultDb.appendLog(ctx, "WARN", "CLAIM", claimRes.exceptionOrNull()?.message ?: "卡密已被占用")
                                             } else {
                                                 CloudChecker.reportActivation(tUrl, tKey, res, machineCode)
-                                                onActivated(res)
                                             }
                                         }
-                                    } else {
-                                        onActivated(res)
                                     }
                                 } else {
                                     CommercialFunnelTracker.track(ctx, ClientFunnelEvent.ACTIVATE_FAIL, res.error)
@@ -744,7 +752,7 @@ private fun MainCockpitApp(
                 break
             }
             val myMc = LicenseGuard.getMachineCode(ctx)
-            if (licenseInfo.isExpiredAt(nowNetSec, cloudStatus.policy, myMc)) {
+            if (nowNetSec > 0L && licenseInfo.isExpiredAt(nowNetSec, cloudStatus.policy, myMc)) {
                 onLicenseInvalidated("授权已到期（公网时间实时核验），请重新输入注册码")
                 break
             }
@@ -763,6 +771,7 @@ private fun MainCockpitApp(
                     val ratio = if (c.hwMaxKhz > 0) (c.curKhz.toFloat() / c.hwMaxKhz.toFloat()).coerceIn(0f, 1f) else 0f
                     val list = (history[c.name] ?: emptyList()) + ratio
                     history[c.name] = if (list.size > 36) list.drop(list.size - 36) else list
+                    LocalVaultDb.recordSample(ctx, c.name, c.curKhz, c.hwMaxKhz, next.cpuTempC)
                 }
             }
         }
@@ -792,7 +801,7 @@ private fun MainCockpitApp(
             var dismissedUpdateVer by remember { mutableIntStateOf(0) }
             var optDialogDownloading by remember { mutableStateOf(false) }
             var optDialogPct by remember { mutableIntStateOf(0) }
-            if (cloudStatus.optionalUpdateAvailable() && dismissedUpdateVer != cloudStatus.policy.latestVersionCode) {
+            if (cloudStatus.optionalUpdateAvailableFor(myMc) && dismissedUpdateVer != cloudStatus.policy.latestVersionCode) {
                 AlertDialog(
                     onDismissRequest = { /* 禁止点击弹窗外部误触关闭，仅允许点击“稍后再说”或“立即更新” */ },
                     properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false),
@@ -863,7 +872,7 @@ private fun MainCockpitApp(
                     Text("公告：${cloudStatus.policy.announcement}", fontSize = 11.sp, color = AmberNeon, fontWeight = FontWeight.SemiBold)
                 }
             }
-            if (cloudStatus.optionalUpdateAvailable()) {
+            if (cloudStatus.optionalUpdateAvailableFor(myMc)) {
                 var optDownloading by remember { mutableStateOf(false) }
                 var optPct by remember { mutableIntStateOf(0) }
                 Row(
@@ -1767,6 +1776,58 @@ private fun GuardScreen(
                 if (replayHint.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
                     Text(replayHint, fontSize = 11.sp, color = activePalette.accentMint)
+                }
+                Spacer(Modifier.height(8.dp))
+                CommercialActionButton(
+                    text = "复制脱敏诊断包 (OP12-DIAG-V1)",
+                    palette = activePalette,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        val bundle = DiagnosticBundleBuilder.buildRedactedBundle(
+                            ctx = guardCtx,
+                            machineCode = machineCode,
+                            tierLabel = licenseInfo.tierLabel,
+                            countdownText = countdownText,
+                            snapshotSummary = "${snapshot.model}/CPU=${snapshot.cpuTempC}C",
+                            logsText = logText
+                        )
+                        LocalClipboardManager.current.let { /* handled via onCopyDiag fallback */ }
+                        val cm = guardCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("op12_diag", bundle))
+                        replayHint = "已复制脱敏诊断包 (可发给客服快速排障)"
+                    }
+                )
+            }
+        }
+        item {
+            val faqPalette = Op12Tokens.DarkPalette
+            var faqExpanded by remember { mutableStateOf(false) }
+            LiquidGlassCard(palette = faqPalette) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { faqExpanded = !faqExpanded },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("套餐权益与自助知识库 (FAQ)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = faqPalette.textPrimary)
+                    Text(if (faqExpanded) "收起" else "展开", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = faqPalette.accentCyan)
+                }
+                AnimatedVisibility(visible = faqExpanded) {
+                    Column(modifier = Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SupportKnowledgeBase.allItems().forEach { faq ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = 0.05f))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(faq.title, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = faqPalette.accentCyan)
+                                Text("现象：${faq.symptom}", fontSize = 10.5.sp, color = faqPalette.textMuted)
+                                Text("建议：${faq.fix}", fontSize = 11.sp, color = faqPalette.textSecondary)
+                            }
+                        }
+                    }
                 }
             }
         }
