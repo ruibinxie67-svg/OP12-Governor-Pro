@@ -1,10 +1,10 @@
 package com.op12.governor
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.net.Uri
-import android.content.Context
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -18,6 +18,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -26,13 +27,19 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -41,6 +48,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -62,9 +70,9 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
@@ -80,6 +88,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -91,53 +100,44 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.slideInVertically
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.runtime.Immutable
-import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -183,17 +183,21 @@ fun OP12GovernorRoot() {
             if (status.online) {
                 licenseInfo = LicenseGuard.inspectSavedLicense(ctx, status)
             }
-            // Adaptive background policy check (12s-30s via QuotaBudgetManager, stops 1s request storm)
             while (true) {
                 val bmPoll = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-                val pctPoll = runCatching { bmPoll?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100 }.getOrDefault(100)
+                val pctPoll = runCatching {
+                    bmPoll?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+                }.getOrDefault(100)
                 val waitMs = DualTrackPollScheduler.nextDelayMs(ctx, pctPoll)
                 delay(waitMs)
                 val next = CloudChecker.syncPolicyAndTime(ctx)
                 if (next.online) {
                     cloudStatus = next
                     val checked = LicenseGuard.inspectSavedLicense(ctx, next)
-                    if (checked.valid != licenseInfo.valid || checked.error != licenseInfo.error || checked.expSec != licenseInfo.expSec) {
+                    if (checked.valid != licenseInfo.valid ||
+                        checked.error != licenseInfo.error ||
+                        checked.expSec != licenseInfo.expSec
+                    ) {
                         expiredNotice = if (checked.valid) "" else checked.error
                         licenseInfo = checked
                     }
@@ -209,7 +213,11 @@ fun OP12GovernorRoot() {
         !cloudStatus.policy.maintenanceMode &&
         !cloudStatus.forceUpdateRequiredFor(LicenseGuard.getMachineCode(ctx)) &&
         licenseInfo.valid &&
-        !licenseInfo.isExpiredAt(cloudStatus.currentNetTimeSec(), cloudStatus.policy, LicenseGuard.getMachineCode(ctx))
+        !licenseInfo.isExpiredAt(
+            cloudStatus.currentNetTimeSec(),
+            cloudStatus.policy,
+            LicenseGuard.getMachineCode(ctx)
+        )
 
     AnimatedContent(
         targetState = when {
@@ -239,7 +247,12 @@ fun OP12GovernorRoot() {
                         DualTrackPollScheduler.boostControlTrack(20_000L)
                         val next = CloudChecker.syncPolicyAndTime(ctx)
                         if (next.online) {
-                            LocalVaultDao.saveCloudPolicyCache(ctx, "latest", null, next.policy.latestVersionName)
+                            LocalVaultDao.saveCloudPolicyCache(
+                                ctx,
+                                "latest",
+                                null,
+                                next.policy.latestVersionName
+                            )
                         }
                         cloudStatus = next
                         if (next.online) {
@@ -290,21 +303,43 @@ private fun SplashStage() {
     )
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         AuroraLiquidBackground()
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.scale(scale)) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.scale(scale)
+        ) {
             Box(
                 modifier = Modifier
                     .size(86.dp)
                     .clip(CircleShape)
-                    .background(Brush.linearGradient(listOf(CyanNeon.copy(alpha = 0.35f), VioletNeon.copy(alpha = 0.35f))))
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                CyanNeon.copy(alpha = 0.35f),
+                                VioletNeon.copy(alpha = 0.35f)
+                            )
+                        )
+                    )
                     .border(1.5.dp, CyanNeon.copy(alpha = 0.75f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Op12VectorArt.BrandLogoMark(palette = Op12Tokens.DarkPalette, modifier = Modifier.size(52.dp))
+                Op12VectorArt.BrandLogoMark(
+                    palette = Op12Tokens.DarkPalette,
+                    modifier = Modifier.size(52.dp)
+                )
             }
             Spacer(Modifier.height(18.dp))
-            Text("OP12 Governor Pro", fontSize = 24.sp, fontWeight = FontWeight.Black, color = TextBright)
+            Text(
+                "OP12 Governor Pro",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Black,
+                color = TextBright
+            )
             Spacer(Modifier.height(6.dp))
-            Text("Cloud Guard · v${BuildConfig.VERSION_NAME}", fontSize = 12.5.sp, color = CyanNeon)
+            Text(
+                "Cloud Guard · v${BuildConfig.VERSION_NAME}",
+                fontSize = 12.5.sp,
+                color = CyanNeon
+            )
         }
     }
 }
@@ -336,7 +371,11 @@ private fun SecurityAndNetGateScreen(
 
     val inMaintenance = cloudStatus.online && cloudStatus.policy.maintenanceMode
     val needUpdate = cloudStatus.forceUpdateRequiredFor(machineCode)
-    val countdownActive = threatMsg == null && cloudStatus.online && !inMaintenance && !needUpdate && !licenseInfo.valid
+    val countdownActive = threatMsg == null &&
+        cloudStatus.online &&
+        !inMaintenance &&
+        !needUpdate &&
+        !licenseInfo.valid
     var otaDownloading by remember { mutableStateOf(false) }
     var otaProgress by remember { mutableIntStateOf(0) }
     val otaScope = rememberCoroutineScope()
@@ -364,8 +403,18 @@ private fun SecurityAndNetGateScreen(
         if (countdownActive && secondsLeft in 1..3) {
             pulseScale.snapTo(0.28f)
             pulseAlpha.snapTo(0.92f)
-            launch { pulseScale.animateTo(2.75f, animationSpec = tween(880, easing = FastOutSlowInEasing)) }
-            launch { pulseAlpha.animateTo(0.04f, animationSpec = tween(880, easing = FastOutSlowInEasing)) }
+            launch {
+                pulseScale.animateTo(
+                    2.75f,
+                    animationSpec = tween(880, easing = FastOutSlowInEasing)
+                )
+            }
+            launch {
+                pulseAlpha.animateTo(
+                    0.04f,
+                    animationSpec = tween(880, easing = FastOutSlowInEasing)
+                )
+            }
         }
     }
 
@@ -411,19 +460,36 @@ private fun SecurityAndNetGateScreen(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            GlassCard(glowAccent = if (countdownActive) cdColor else if (cloudStatus.online && !needUpdate) CyanNeon else RoseNeon) {
+            GlassCard(
+                glowAccent = if (countdownActive) cdColor
+                else if (cloudStatus.online && !needUpdate) CyanNeon
+                else RoseNeon
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Box(
                             modifier = Modifier
                                 .size(44.dp)
                                 .clip(CircleShape)
-                                .background((if (countdownActive) cdColor else if (cloudStatus.online && !needUpdate) CyanNeon else RoseNeon).copy(alpha = 0.2f))
-                                .border(1.dp, (if (countdownActive) cdColor else if (cloudStatus.online && !needUpdate) CyanNeon else RoseNeon).copy(alpha = 0.55f), CircleShape),
+                                .background(
+                                    (if (countdownActive) cdColor
+                                    else if (cloudStatus.online && !needUpdate) CyanNeon
+                                    else RoseNeon).copy(alpha = 0.2f)
+                                )
+                                .border(
+                                    1.dp,
+                                    (if (countdownActive) cdColor
+                                    else if (cloudStatus.online && !needUpdate) CyanNeon
+                                    else RoseNeon).copy(alpha = 0.55f),
+                                    CircleShape
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -438,8 +504,17 @@ private fun SecurityAndNetGateScreen(
                         }
                         Spacer(Modifier.width(12.dp))
                         Column {
-                            Text("安全准入与公网授时", fontSize = 16.5.sp, fontWeight = FontWeight.Black, color = TextBright)
-                            Text("ECDSA-P256 验签 · 防改时防注入", fontSize = 11.sp, color = TextDim)
+                            Text(
+                                "安全准入与公网授时",
+                                fontSize = 16.5.sp,
+                                fontWeight = FontWeight.Black,
+                                color = TextBright
+                            )
+                            Text(
+                                "ECDSA-P256 验签 · 防改时防注入",
+                                fontSize = 11.sp,
+                                color = TextDim
+                            )
                         }
                     }
                     if (countdownActive) {
@@ -450,7 +525,12 @@ private fun SecurityAndNetGateScreen(
                                 .border(1.dp, cdColor.copy(alpha = 0.65f), CircleShape)
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
-                            Text("${secondsLeft}s 自动关闭", fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, color = cdColor)
+                            Text(
+                                "${secondsLeft}s 自动关闭",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = cdColor
+                            )
                         }
                     }
                 }
@@ -459,7 +539,10 @@ private fun SecurityAndNetGateScreen(
                     Spacer(Modifier.height(10.dp))
                     LinearProgressIndicator(
                         progress = { barProgress },
-                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(CircleShape),
                         color = cdColor,
                         trackColor = Color.White.copy(alpha = 0.12f)
                     )
@@ -477,10 +560,19 @@ private fun SecurityAndNetGateScreen(
                         )
                     }
                     cloudStatus.checking -> {
-                        Text("正在安全校验，请稍候...", fontSize = 13.sp, color = CyanNeon)
+                        Text(
+                            "正在安全校验，请稍候...",
+                            fontSize = 13.sp,
+                            color = CyanNeon
+                        )
                     }
                     !cloudStatus.online -> {
-                        Text("网络连接失败", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = RoseNeon)
+                        Text(
+                            "网络连接失败",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = RoseNeon
+                        )
                         Spacer(Modifier.height(4.dp))
                         Text(
                             "当前未检测到可用网络，请开启移动数据或 Wi-Fi 后重试。",
@@ -493,19 +585,35 @@ private fun SecurityAndNetGateScreen(
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onRetryNet()
                             },
-                            modifier = Modifier.fillMaxWidth().height(46.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CyanNeon,
+                                contentColor = Color.Black
+                            )
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(6.dp))
                             Text("重新联网授时", fontWeight = FontWeight.Bold)
                         }
                     }
                     inMaintenance -> {
-                        Text("系统正在云端维护中", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = AmberNeon)
+                        Text(
+                            "系统正在云端维护中",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = AmberNeon
+                        )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            cloudStatus.policy.maintenanceMsg.ifEmpty { "管理员已临时开启维护模式，请稍后点击下方按钮重新检测。" },
+                            cloudStatus.policy.maintenanceMsg.ifEmpty {
+                                "管理员已临时开启维护模式，请稍后点击下方按钮重新检测。"
+                            },
                             fontSize = 12.sp,
                             color = TextSub
                         )
@@ -515,33 +623,62 @@ private fun SecurityAndNetGateScreen(
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 onRetryNet()
                             },
-                            modifier = Modifier.fillMaxWidth().height(46.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CyanNeon,
+                                contentColor = Color.Black
+                            )
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(6.dp))
                             Text("重新检测维护状态", fontWeight = FontWeight.Bold)
                         }
                     }
                     needUpdate -> {
-                        Text("发现强制更新版本 v${cloudStatus.policy.latestVersionName}", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = AmberNeon)
+                        Text(
+                            "发现强制更新版本 v${cloudStatus.policy.latestVersionName}",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = AmberNeon
+                        )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            cloudStatus.policy.changelog.ifEmpty { "当前版本（${BuildConfig.VERSION_NAME}）已停用，请下载安装最新版本后继续使用。" },
+                            cloudStatus.policy.changelog.ifEmpty {
+                                "当前版本（${BuildConfig.VERSION_NAME}）已停用，请下载安装最新版本后继续使用。"
+                            },
                             fontSize = 12.sp,
                             color = TextSub
                         )
                         if (otaDownloading) {
                             Spacer(Modifier.height(10.dp))
                             LinearProgressIndicator(
-                                progress = { if (otaProgress >= 0) (otaProgress / 100f).coerceIn(0f, 1f) else 0.5f },
-                                modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                                progress = {
+                                    if (otaProgress >= 0) {
+                                        (otaProgress / 100f).coerceIn(0f, 1f)
+                                    } else {
+                                        0.5f
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(CircleShape),
                                 color = AmberNeon,
                                 trackColor = Color.White.copy(alpha = 0.14f)
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                if (otaProgress >= 0) "正在应用内下载安装包 $otaProgress%..." else "正在下载安装包...",
+                                if (otaProgress >= 0) {
+                                    "正在应用内下载安装包 $otaProgress%..."
+                                } else {
+                                    "正在下载安装包..."
+                                },
                                 fontSize = 11.5.sp,
                                 color = AmberNeon
                             )
@@ -558,27 +695,49 @@ private fun SecurityAndNetGateScreen(
                                     otaProgress = 0
                                     errorMsg = ""
                                     otaScope.launch {
-                                        val res = ApkUpdater.downloadAndInstall(ctx, cloudStatus.policy.updateUrl) { p ->
+                                        val res = ApkUpdater.downloadAndInstall(
+                                            ctx,
+                                            cloudStatus.policy.updateUrl
+                                        ) { p ->
                                             otaProgress = p
                                         }
                                         otaDownloading = false
-                                        res.onFailure { e -> errorMsg = e.message ?: "下载失败，请尝试浏览器下载" }
+                                        res.onFailure { e ->
+                                            errorMsg = e.message ?: "下载失败，请尝试浏览器下载"
+                                        }
                                     }
                                 }
                             },
                             enabled = !otaDownloading,
-                            modifier = Modifier.fillMaxWidth().height(48.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = AmberNeon, contentColor = Color.Black)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AmberNeon,
+                                contentColor = Color.Black
+                            )
                         ) {
-                            Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Rounded.SystemUpdate,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(6.dp))
-                            Text(if (otaDownloading) "正在下载..." else "应用内一键下载安装", fontWeight = FontWeight.ExtraBold)
+                            Text(
+                                if (otaDownloading) "正在下载..." else "应用内一键下载安装",
+                                fontWeight = FontWeight.ExtraBold
+                            )
                         }
                         Spacer(Modifier.height(6.dp))
                         TextButton(
                             onClick = {
                                 runCatching {
-                                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cloudStatus.policy.updateUrl)))
+                                    ctx.startActivity(
+                                        Intent(
+                                            Intent.ACTION_VIEW,
+                                            Uri.parse(cloudStatus.policy.updateUrl)
+                                        )
+                                    )
                                 }
                             },
                             modifier = Modifier.fillMaxWidth()
@@ -588,9 +747,19 @@ private fun SecurityAndNetGateScreen(
                     }
                     else -> {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = MintNeon, modifier = Modifier.size(16.dp))
+                            Icon(
+                                Icons.Rounded.CloudDone,
+                                contentDescription = null,
+                                tint = MintNeon,
+                                modifier = Modifier.size(16.dp)
+                            )
                             Spacer(Modifier.width(6.dp))
-                            Text("安全校验已通过 · 请在 60 秒内输入激活码", fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "安全校验已通过 · 请在 60 秒内输入激活码",
+                                fontSize = 11.5.sp,
+                                color = MintNeon,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                         Spacer(Modifier.height(10.dp))
                         Row(
@@ -598,11 +767,28 @@ private fun SecurityAndNetGateScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(Color.Black.copy(alpha = 0.45f))
-                                .border(1.dp, CyanNeon.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
+                                .border(
+                                    1.dp,
+                                    CyanNeon.copy(alpha = 0.30f),
+                                    RoundedCornerShape(14.dp)
+                                )
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    clipboard.setText(AnnotatedString(LicenseGuard.buildDeviceApplyCode(ctx, Build.SOC_MODEL, Build.HARDWARE, System.getProperty("os.version") ?: "")))
-                                    CommercialFunnelTracker.track(ctx, ClientFunnelEvent.COPY_MACHINE_CODE, machineCode)
+                                    clipboard.setText(
+                                        AnnotatedString(
+                                            LicenseGuard.buildDeviceApplyCode(
+                                                ctx,
+                                                Build.SOC_MODEL,
+                                                Build.HARDWARE,
+                                                System.getProperty("os.version") ?: ""
+                                            )
+                                        )
+                                    )
+                                    CommercialFunnelTracker.track(
+                                        ctx,
+                                        ClientFunnelEvent.COPY_MACHINE_CODE,
+                                        machineCode
+                                    )
                                     errorMsg = "已复制设备特征与机器码 (DEV1)"
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -610,15 +796,33 @@ private fun SecurityAndNetGateScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("本机多维硬件机器码（通用卡密可不填）", fontSize = 10.sp, color = TextDim)
-                                Text(machineCode, fontSize = 12.5.sp, fontWeight = FontWeight.Black, fontFamily = FontFamily.Monospace, color = CyanNeon)
+                                Text(
+                                    "本机多维硬件机器码（通用卡密可不填）",
+                                    fontSize = 10.sp,
+                                    color = TextDim
+                                )
+                                Text(
+                                    machineCode,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Black,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = CyanNeon
+                                )
                             }
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = "复制", tint = TextSub, modifier = Modifier.size(17.dp))
+                            Icon(
+                                Icons.Rounded.ContentCopy,
+                                contentDescription = "复制",
+                                tint = TextSub,
+                                modifier = Modifier.size(17.dp)
+                            )
                         }
                         Spacer(Modifier.height(10.dp))
                         OutlinedTextField(
                             value = licenseInput,
-                            onValueChange = { licenseInput = it; errorMsg = "" },
+                            onValueChange = {
+                                licenseInput = it
+                                errorMsg = ""
+                            },
                             label = { Text("粘贴 V1 卡密或签名注册码") },
                             singleLine = false,
                             maxLines = 3,
@@ -646,37 +850,82 @@ private fun SecurityAndNetGateScreen(
                         Button(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                CommercialFunnelTracker.track(ctx, ClientFunnelEvent.ACTIVATE_ATTEMPT, machineCode)
-                                val res = LicenseGuard.activateWithCode(ctx, licenseInput, cloudStatus)
+                                CommercialFunnelTracker.track(
+                                    ctx,
+                                    ClientFunnelEvent.ACTIVATE_ATTEMPT,
+                                    machineCode
+                                )
+                                val res = LicenseGuard.activateWithCode(
+                                    ctx,
+                                    licenseInput,
+                                    cloudStatus
+                                )
                                 if (res.valid) {
-                                    CommercialFunnelTracker.track(ctx, ClientFunnelEvent.ACTIVATE_SUCCESS, res.tierLabel)
+                                    CommercialFunnelTracker.track(
+                                        ctx,
+                                        ClientFunnelEvent.ACTIVATE_SUCCESS,
+                                        res.tierLabel
+                                    )
                                     val cached = LicenseGuard.getCachedTelemetry(ctx)
                                     val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
                                     val tKey = cloudStatus.policy.telemetryAnonKey.ifBlank { cached.second }
-                                    LocalVaultDb.appendLog(ctx, "INFO", "ACTIVATE", "本地ECDSA验签通过 tier=${res.tierLabel}")
+                                    LocalVaultDb.appendLog(
+                                        ctx,
+                                        "INFO",
+                                        "ACTIVATE",
+                                        "本地ECDSA验签通过 tier=${res.tierLabel}"
+                                    )
                                     errorMsg = ""
-                                    // Enter main UI immediately on verified token; enforce cloud bind check asynchronously with rollback on conflict
                                     onActivated(res)
                                     if (tUrl.isNotBlank()) {
                                         otaScope.launch {
-                                            val claimRes = CloudChecker.claimCard(tUrl, tKey, res.nonce, machineCode)
+                                            val claimRes = CloudChecker.claimCard(
+                                                tUrl,
+                                                tKey,
+                                                res.nonce,
+                                                machineCode
+                                            )
                                             if (claimRes.isFailure) {
                                                 LicenseGuard.revokeLicense(ctx)
-                                                LocalVaultDb.appendLog(ctx, "WARN", "CLAIM", claimRes.exceptionOrNull()?.message ?: "卡密已被占用")
+                                                LocalVaultDb.appendLog(
+                                                    ctx,
+                                                    "WARN",
+                                                    "CLAIM",
+                                                    claimRes.exceptionOrNull()?.message
+                                                        ?: "卡密已被占用"
+                                                )
                                             } else {
-                                                CloudChecker.reportActivation(tUrl, tKey, res, machineCode)
+                                                CloudChecker.reportActivation(
+                                                    tUrl,
+                                                    tKey,
+                                                    res,
+                                                    machineCode
+                                                )
                                             }
                                         }
                                     }
                                 } else {
-                                    CommercialFunnelTracker.track(ctx, ClientFunnelEvent.ACTIVATE_FAIL, res.error)
+                                    CommercialFunnelTracker.track(
+                                        ctx,
+                                        ClientFunnelEvent.ACTIVATE_FAIL,
+                                        res.error
+                                    )
                                     errorMsg = res.error
                                 }
                             },
-                            modifier = Modifier.fillMaxWidth().height(48.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = cdColor, contentColor = Color.Black)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = cdColor,
+                                contentColor = Color.Black
+                            )
                         ) {
-                            Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Rounded.Key,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(6.dp))
                             Text("验签解锁进入驾驶舱", fontWeight = FontWeight.ExtraBold)
                         }
@@ -719,8 +968,12 @@ private fun MainCockpitApp(
         }
     }
 
-    // Adaptive commercial heartbeat (battery + daily quota budget aware)
-    LaunchedEffect(licenseInfo.valid, licenseInfo.nonce, cloudStatus.policy.telemetryUrl, cloudStatus.policy.telemetryAnonKey) {
+    LaunchedEffect(
+        licenseInfo.valid,
+        licenseInfo.nonce,
+        cloudStatus.policy.telemetryUrl,
+        cloudStatus.policy.telemetryAnonKey
+    ) {
         val mc = LicenseGuard.getMachineCode(ctx)
         val cached = LicenseGuard.getCachedTelemetry(ctx)
         val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
@@ -733,7 +986,9 @@ private fun MainCockpitApp(
                     OfflineQueueAutoReplay.flushPending(ctx, tUrl, tKey, licenseInfo, mc)
                 }
                 QuotaBudgetManager.recordRequest(ctx, savedBy304 = false)
-                val battPct = runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100 }.getOrDefault(100)
+                val battPct = runCatching {
+                    bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+                }.getOrDefault(100)
                 delay(QuotaBudgetManager.recommendedHeartbeatMs(ctx, battPct))
             } else {
                 delay(2_000L)
@@ -741,7 +996,6 @@ private fun MainCockpitApp(
         }
     }
 
-    // 1-second authoritative countdown & anti-tamper watchdog
     LaunchedEffect(cloudStatus, licenseInfo) {
         while (true) {
             delay(1000L)
@@ -752,7 +1006,9 @@ private fun MainCockpitApp(
                 break
             }
             val myMc = LicenseGuard.getMachineCode(ctx)
-            if (nowNetSec > 0L && licenseInfo.isExpiredAt(nowNetSec, cloudStatus.policy, myMc)) {
+            if (nowNetSec > 0L &&
+                licenseInfo.isExpiredAt(nowNetSec, cloudStatus.policy, myMc)
+            ) {
                 onLicenseInvalidated("授权已到期（公网时间实时核验），请重新输入注册码")
                 break
             }
@@ -768,10 +1024,14 @@ private fun MainCockpitApp(
                 val next = RootEngine.pollTelemetry()
                 snapshot = next
                 next.clusters.forEach { c ->
-                    val ratio = if (c.hwMaxKhz > 0) (c.curKhz.toFloat() / c.hwMaxKhz.toFloat()).coerceIn(0f, 1f) else 0f
+                    val ratio = if (c.hwMaxKhz > 0) {
+                        (c.curKhz.toFloat() / c.hwMaxKhz.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
                     val list = (history[c.name] ?: emptyList()) + ratio
                     history[c.name] = if (list.size > 36) list.drop(list.size - 36) else list
-                    LocalVaultDb.recordSample(ctx, c.name, c.curKhz, c.hwMaxKhz, next.cpuTempC)
+                    LocalVaultDb.recordSample(ctx, c.name, c.curKhz.toInt(), c.hwMaxKhz.toInt(), next.cpuTempC)
                 }
             }
         }
@@ -782,13 +1042,23 @@ private fun MainCockpitApp(
     val countdownText = licenseInfo.formatRemaining(nowNetSec, cloudStatus.policy, myMc)
     val expiringSoon = licenseInfo.expSec > 0L && (licenseInfo.expSec - nowNetSec) in 1L..300L
     LaunchedEffect(expiringSoon) {
-        if (expiringSoon) CommercialFunnelTracker.track(ctx, ClientFunnelEvent.RENEW_REMINDER_SHOWN, countdownText)
+        if (expiringSoon) {
+            CommercialFunnelTracker.track(
+                ctx,
+                ClientFunnelEvent.RENEW_REMINDER_SHOWN,
+                countdownText
+            )
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
         AuroraLiquidBackground()
 
-        Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+        ) {
             TopBrandBar(snapshot, countdownText, expiringSoon)
             FluidSyncPill(
                 cloudStatus = cloudStatus,
@@ -801,10 +1071,15 @@ private fun MainCockpitApp(
             var dismissedUpdateVer by remember { mutableIntStateOf(0) }
             var optDialogDownloading by remember { mutableStateOf(false) }
             var optDialogPct by remember { mutableIntStateOf(0) }
-            if (cloudStatus.optionalUpdateAvailableFor(myMc) && dismissedUpdateVer != cloudStatus.policy.latestVersionCode) {
+            if (cloudStatus.optionalUpdateAvailableFor(myMc) &&
+                dismissedUpdateVer != cloudStatus.policy.latestVersionCode
+            ) {
                 AlertDialog(
-                    onDismissRequest = { /* 禁止点击弹窗外部误触关闭，仅允许点击“稍后再说”或“立即更新” */ },
-                    properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false),
+                    onDismissRequest = { },
+                    properties = DialogProperties(
+                        dismissOnClickOutside = false,
+                        dismissOnBackPress = false
+                    ),
                     containerColor = Color(0xFF0E1729),
                     title = {
                         Text(
@@ -816,18 +1091,33 @@ private fun MainCockpitApp(
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (cloudStatus.policy.changelog.isNotBlank()) {
-                                Text(cloudStatus.policy.changelog, color = TextBright, fontSize = 13.sp)
+                                Text(
+                                    cloudStatus.policy.changelog,
+                                    color = TextBright,
+                                    fontSize = 13.sp
+                                )
                             } else {
-                                Text("云端已发布新版安装包，建议立即下载更新以获得最新优化。", color = TextBright, fontSize = 13.sp)
+                                Text(
+                                    "云端已发布新版安装包，建议立即下载更新以获得最新优化。",
+                                    color = TextBright,
+                                    fontSize = 13.sp
+                                )
                             }
                             if (optDialogDownloading) {
                                 LinearProgressIndicator(
                                     progress = { optDialogPct / 100f },
-                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(3.dp)),
                                     color = CyanNeon,
                                     trackColor = Color(0xFF1E293B)
                                 )
-                                Text("正在下载安装包... $optDialogPct%", color = CyanNeon, fontSize = 12.sp)
+                                Text(
+                                    "正在下载安装包... $optDialogPct%",
+                                    color = CyanNeon,
+                                    fontSize = 12.sp
+                                )
                             }
                         }
                     },
@@ -838,20 +1128,35 @@ private fun MainCockpitApp(
                                 optDialogDownloading = true
                                 optDialogPct = 0
                                 scope.launch {
-                                    val res = ApkUpdater.downloadAndInstall(ctx, cloudStatus.policy.updateUrl) { p -> optDialogPct = p }
+                                    val res = ApkUpdater.downloadAndInstall(
+                                        ctx,
+                                        cloudStatus.policy.updateUrl
+                                    ) { p ->
+                                        optDialogPct = p
+                                    }
                                     optDialogDownloading = false
-                                    res.onFailure { e -> toast(e.message ?: "下载失败") }
+                                    res.onFailure { e ->
+                                        toast(e.message ?: "下载失败")
+                                    }
                                 }
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = CyanNeon, contentColor = Color.Black)
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CyanNeon,
+                                contentColor = Color.Black
+                            )
                         ) {
-                            Text(if (optDialogDownloading) "下载中" else "立即更新", fontWeight = FontWeight.Bold)
+                            Text(
+                                if (optDialogDownloading) "下载中" else "立即更新",
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     },
                     dismissButton = {
                         TextButton(
                             enabled = !optDialogDownloading,
-                            onClick = { dismissedUpdateVer = cloudStatus.policy.latestVersionCode }
+                            onClick = {
+                                dismissedUpdateVer = cloudStatus.policy.latestVersionCode
+                            }
                         ) {
                             Text("稍后再说", color = TextDim)
                         }
@@ -869,7 +1174,12 @@ private fun MainCockpitApp(
                         .border(1.dp, AmberNeon.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                         .padding(horizontal = 12.dp, vertical = 6.dp)
                 ) {
-                    Text("公告：${cloudStatus.policy.announcement}", fontSize = 11.sp, color = AmberNeon, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "公告：${cloudStatus.policy.announcement}",
+                        fontSize = 11.sp,
+                        color = AmberNeon,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
             if (cloudStatus.optionalUpdateAvailableFor(myMc)) {
@@ -887,9 +1197,16 @@ private fun MainCockpitApp(
                                 optDownloading = true
                                 optPct = 0
                                 scope.launch {
-                                    val res = ApkUpdater.downloadAndInstall(ctx, cloudStatus.policy.updateUrl) { p -> optPct = p }
+                                    val res = ApkUpdater.downloadAndInstall(
+                                        ctx,
+                                        cloudStatus.policy.updateUrl
+                                    ) { p ->
+                                        optPct = p
+                                    }
                                     optDownloading = false
-                                    res.onFailure { e -> toast(e.message ?: "下载失败") }
+                                    res.onFailure { e ->
+                                        toast(e.message ?: "下载失败")
+                                    }
                                 }
                             }
                         }
@@ -898,13 +1215,21 @@ private fun MainCockpitApp(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        if (optDownloading) "正在下载 v${cloudStatus.policy.latestVersionName} ($optPct%)"
-                        else "发现新版 v${cloudStatus.policy.latestVersionName} 可选更新",
+                        if (optDownloading) {
+                            "正在下载 v${cloudStatus.policy.latestVersionName} ($optPct%)"
+                        } else {
+                            "发现新版 v${cloudStatus.policy.latestVersionName} 可选更新"
+                        },
                         fontSize = 11.sp,
                         color = CyanNeon,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(if (optDownloading) "下载中" else "一键安装", fontSize = 11.sp, color = TextBright, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (optDownloading) "下载中" else "一键安装",
+                        fontSize = 11.sp,
+                        color = TextBright,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
 
@@ -1043,17 +1368,33 @@ private fun MainCockpitApp(
                         onCopyDiag = {
                             val report = buildString {
                                 appendLine("=== OP12 GOVERNOR PRO v${BuildConfig.VERSION_NAME} DIAG ===")
-                                appendLine("Model: ${snapshot.model} | Android ${snapshot.androidVer} | Kernel ${snapshot.kernelVer} | SELinux: ${snapshot.selinux}")
-                                appendLine("Load: ${snapshot.load1m} | RAM: ${snapshot.memUsedMb}/${snapshot.memTotalMb}MB (${snapshot.memPct}%) | TCP: ${snapshot.tcpCc}")
-                                appendLine("Temps: CPU=${snapshot.cpuTempC}C GPU=${snapshot.gpuTempC}C Batt=${snapshot.battTempC}C")
-                                appendLine("Battery: ${snapshot.battMa}mA ${snapshot.battVoltV}V ${snapshot.battWatts}W SOH=${snapshot.battSoh}%")
-                                appendLine("License: ${licenseInfo.tierLabel} | $countdownText | Nonce=${licenseInfo.nonce}")
+                                appendLine(
+                                    "Model: ${snapshot.model} | Android ${snapshot.androidVer} | Kernel ${snapshot.kernelVer} | SELinux: ${snapshot.selinux}"
+                                )
+                                appendLine(
+                                    "Load: ${snapshot.load1m} | RAM: ${snapshot.memUsedMb}/${snapshot.memTotalMb}MB (${snapshot.memPct}%) | TCP: ${snapshot.tcpCc}"
+                                )
+                                appendLine(
+                                    "Temps: CPU=${snapshot.cpuTempC}C GPU=${snapshot.gpuTempC}C Batt=${snapshot.battTempC}C"
+                                )
+                                appendLine(
+                                    "Battery: ${snapshot.battMa}mA ${snapshot.battVoltV}V ${snapshot.battWatts}W SOH=${snapshot.battSoh}%"
+                                )
+                                appendLine(
+                                    "License: ${licenseInfo.tierLabel} | $countdownText | Nonce=${licenseInfo.nonce}"
+                                )
                                 val (dq, d304) = QuotaBudgetManager.quotaSummary(ctx)
-                                appendLine("Quota: req=$dq saved304=$d304 | OfflineQueue=${OfflineSyncQueue.pendingItems(ctx).size} | SelfHeal=${CloudFaultSimulator.runSelfHealingCheck()} | Whitelist=${cloudStatus.policy.whitelistMachines.size} | Funnel=${CommercialFunnelTracker.exportFunnelDigest(ctx)}")
+                                appendLine(
+                                    "Quota: req=$dq saved304=$d304 | OfflineQueue=${OfflineSyncQueue.pendingItems(ctx).size} | SelfHeal=${CloudFaultSimulator.runSelfHealingCheck()} | Whitelist=${cloudStatus.policy.whitelistMachines.size} | Funnel=${CommercialFunnelTracker.exportFunnelDigest(ctx)}"
+                                )
                                 snapshot.clusters.forEach {
-                                    appendLine("${it.name}: cur=${it.curKhz} min=${it.minKhz} max=${it.maxKhz} gov=${it.gov}")
+                                    appendLine(
+                                        "${it.name}: cur=${it.curKhz} min=${it.minKhz} max=${it.maxKhz} gov=${it.gov}"
+                                    )
                                 }
-                                appendLine("GPU: cur=${snapshot.gpu.curHz} min=${snapshot.gpu.minHz} max=${snapshot.gpu.maxHz} gov=${snapshot.gpu.gov}")
+                                appendLine(
+                                    "GPU: cur=${snapshot.gpu.curHz} min=${snapshot.gpu.minHz} max=${snapshot.gpu.maxHz} gov=${snapshot.gpu.gov}"
+                                )
                                 appendLine("--- LOGS ---")
                                 appendLine(RootEngine.getLogsText())
                             }
@@ -1092,7 +1433,13 @@ private fun MainCockpitApp(
             AlertDialog(
                 onDismissRequest = { confirmAction = null },
                 containerColor = Color(0xFF101827),
-                title = { Text("安全确认", fontWeight = FontWeight.Bold, color = TextBright) },
+                title = {
+                    Text(
+                        "安全确认",
+                        fontWeight = FontWeight.Bold,
+                        color = TextBright
+                    )
+                },
                 text = { Text(desc, color = TextSub) },
                 confirmButton = {
                     Button(
@@ -1100,14 +1447,21 @@ private fun MainCockpitApp(
                             confirmAction = null
                             scope.launch { action() }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = RoseNeon, contentColor = Color.Black)
-                    ) { Text("确认执行", fontWeight = FontWeight.Bold) }
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = RoseNeon,
+                            contentColor = Color.Black
+                        )
+                    ) {
+                        Text("确认执行", fontWeight = FontWeight.Bold)
+                    }
                 },
                 dismissButton = {
                     TextButton(
                         onClick = { confirmAction = null },
                         colors = ButtonDefaults.textButtonColors(contentColor = TextSub)
-                    ) { Text("取消") }
+                    ) {
+                        Text("取消")
+                    }
                 }
             )
         }
@@ -1134,8 +1488,17 @@ private fun CockpitScreen(
 
         item {
             GlassCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("多簇实时频谱示波器", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "多簇实时频谱示波器",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextBright
+                    )
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
@@ -1159,7 +1522,10 @@ private fun CockpitScreen(
                 Spacer(Modifier.height(10.dp))
                 SpectrumWaveCanvas(snapshot.clusters, history, hiddenClusters)
                 Spacer(Modifier.height(10.dp))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     snapshot.clusters.forEachIndexed { idx, c ->
                         val col = ClusterPalette[idx % ClusterPalette.size]
                         val off = hiddenClusters[c.name] == true
@@ -1167,14 +1533,27 @@ private fun CockpitScreen(
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .background(Color.White.copy(alpha = if (off) 0.03f else 0.09f))
-                                .border(1.dp, Color.White.copy(alpha = if (off) 0.08f else 0.22f), CircleShape)
+                                .border(
+                                    1.dp,
+                                    Color.White.copy(alpha = if (off) 0.08f else 0.22f),
+                                    CircleShape
+                                )
                                 .clickable { onToggleClusterLegend(c.name) }
                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(modifier = Modifier.size(8.dp).clip(RoundedCornerShape(3.dp)).background(col.copy(alpha = if (off) 0.3f else 1f)))
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(col.copy(alpha = if (off) 0.3f else 1f))
+                            )
                             Spacer(Modifier.width(5.dp))
-                            Text(c.label, fontSize = 11.sp, color = if (off) TextDim else TextBright)
+                            Text(
+                                c.label,
+                                fontSize = 11.sp,
+                                color = if (off) TextDim else TextBright
+                            )
                         }
                     }
                 }
@@ -1188,23 +1567,57 @@ private fun CockpitScreen(
 
         item {
             GlassCard {
-                Text("各簇实时主频与调度器", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                Text(
+                    "各簇实时主频与调度器",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextBright
+                )
                 Spacer(Modifier.height(10.dp))
                 snapshot.clusters.forEachIndexed { idx, c ->
                     val col = ClusterPalette[idx % ClusterPalette.size]
-                    val ratio = if (c.hwMaxKhz > 0) (c.curKhz.toFloat() / c.hwMaxKhz.toFloat()).coerceIn(0f, 1f) else 0f
+                    val ratio = if (c.hwMaxKhz > 0) {
+                        (c.curKhz.toFloat() / c.hwMaxKhz.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
                     val animFrac by animateFloatAsState(
                         targetValue = ratio,
                         animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f),
                         label = c.name
                     )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("${c.label} (${c.name})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextSub)
-                        Text(String.format("%.2f GHz · %s", c.curKhz / 1_000_000f, c.gov), fontSize = 12.sp, fontWeight = FontWeight.Bold, color = col)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "${c.label} (${c.name})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextSub
+                        )
+                        Text(
+                            String.format("%.2f GHz · %s", c.curKhz / 1_000_000f, c.gov),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = col
+                        )
                     }
                     Spacer(Modifier.height(5.dp))
-                    Box(Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.10f))) {
-                        Box(Modifier.fillMaxWidth(animFrac).height(6.dp).clip(CircleShape).background(col))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.10f))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(animFrac)
+                                .height(6.dp)
+                                .clip(CircleShape)
+                                .background(col)
+                        )
                     }
                     if (idx < snapshot.clusters.lastIndex) Spacer(Modifier.height(10.dp))
                 }
@@ -1230,7 +1643,12 @@ private fun TuningScreen(
     ) {
         item {
             GlassCard {
-                Text("智能场景预设", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                Text(
+                    "智能场景预设",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextBright
+                )
                 Spacer(Modifier.height(10.dp))
                 val presets = listOf(
                     Triple("eco", "极客省电", "限制高耗频段 · 长效续航"),
@@ -1239,7 +1657,10 @@ private fun TuningScreen(
                     Triple("lock_max", "全核锁满", "全簇最高频 · 二次确认")
                 )
                 for (row in 0..1) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         for (col in 0..1) {
                             val (id, name, desc) = presets[row * 2 + col]
                             val accent = listOf(MintNeon, CyanNeon, VioletNeon, AmberNeon)[row * 2 + col]
@@ -1248,14 +1669,23 @@ private fun TuningScreen(
                                     .weight(1f)
                                     .clip(RoundedCornerShape(16.dp))
                                     .background(Color.White.copy(alpha = 0.06f))
-                                    .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                                    .border(
+                                        1.dp,
+                                        accent.copy(alpha = 0.35f),
+                                        RoundedCornerShape(16.dp)
+                                    )
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         onApplyPreset(id)
                                     }
                                     .padding(12.dp)
                             ) {
-                                Text(name, fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                                Text(
+                                    name,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextBright
+                                )
                                 Spacer(Modifier.height(3.dp))
                                 Text(desc, fontSize = 10.5.sp, color = TextDim)
                             }
@@ -1274,8 +1704,12 @@ private fun TuningScreen(
 
             val expanded = expandedState[c.name] ?: (idx == 0)
             var dirty by remember(c.name) { mutableStateOf(false) }
-            var minIdx by remember(c.name) { mutableIntStateOf(freqs.indexOf(c.minKhz).coerceAtLeast(0)) }
-            var maxIdx by remember(c.name) { mutableIntStateOf(freqs.indexOf(c.maxKhz).coerceAtLeast(freqs.lastIndex)) }
+            var minIdx by remember(c.name) {
+                mutableIntStateOf(freqs.indexOf(c.minKhz).coerceAtLeast(0))
+            }
+            var maxIdx by remember(c.name) {
+                mutableIntStateOf(freqs.indexOf(c.maxKhz).coerceAtLeast(freqs.lastIndex))
+            }
             var selGov by remember(c.name) { mutableStateOf(c.gov) }
 
             LaunchedEffect(c.minKhz, c.maxKhz, c.gov) {
@@ -1298,11 +1732,25 @@ private fun TuningScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column {
-                        Text("${c.label} · 核心 ${c.cpus.joinToString(" ")}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                        Text("${c.minKhz / 1000}-${c.maxKhz / 1000} MHz · ${c.gov}", fontSize = 11.sp, color = TextDim)
+                        Text(
+                            "${c.label} · 核心 ${c.cpus.joinToString(" ")}",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextBright
+                        )
+                        Text(
+                            "${c.minKhz / 1000}-${c.maxKhz / 1000} MHz · ${c.gov}",
+                            fontSize = 11.sp,
+                            color = TextDim
+                        )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("${c.curKhz / 1000} MHz", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = col)
+                        Text(
+                            "${c.curKhz / 1000} MHz",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = col
+                        )
                         Spacer(Modifier.width(4.dp))
                         Icon(
                             if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
@@ -1315,7 +1763,11 @@ private fun TuningScreen(
                 AnimatedVisibility(visible = expanded) {
                     Column {
                         Spacer(Modifier.height(10.dp))
-                        Text("最小频率下限: ${freqs.getOrElse(minIdx) { c.minKhz } / 1000} MHz", fontSize = 11.5.sp, color = TextSub)
+                        Text(
+                            "最小频率下限: ${freqs.getOrElse(minIdx) { c.minKhz } / 1000} MHz",
+                            fontSize = 11.5.sp,
+                            color = TextSub
+                        )
                         Slider(
                             value = minIdx.toFloat(),
                             onValueChange = {
@@ -1325,10 +1777,18 @@ private fun TuningScreen(
                             },
                             valueRange = 0f..freqs.lastIndex.coerceAtLeast(1).toFloat(),
                             enabled = freqs.size > 1,
-                            colors = SliderDefaults.colors(thumbColor = col, activeTrackColor = col, inactiveTrackColor = Color.White.copy(alpha = 0.16f))
+                            colors = SliderDefaults.colors(
+                                thumbColor = col,
+                                activeTrackColor = col,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                            )
                         )
 
-                        Text("最大频率上限: ${freqs.getOrElse(maxIdx) { c.maxKhz } / 1000} MHz", fontSize = 11.5.sp, color = TextSub)
+                        Text(
+                            "最大频率上限: ${freqs.getOrElse(maxIdx) { c.maxKhz } / 1000} MHz",
+                            fontSize = 11.5.sp,
+                            color = TextSub
+                        )
                         Slider(
                             value = maxIdx.toFloat(),
                             onValueChange = {
@@ -1338,17 +1798,31 @@ private fun TuningScreen(
                             },
                             valueRange = 0f..freqs.lastIndex.coerceAtLeast(1).toFloat(),
                             enabled = freqs.size > 1,
-                            colors = SliderDefaults.colors(thumbColor = col, activeTrackColor = col, inactiveTrackColor = Color.White.copy(alpha = 0.16f))
+                            colors = SliderDefaults.colors(
+                                thumbColor = col,
+                                activeTrackColor = col,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                            )
                         )
 
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             c.availGovs.forEach { g ->
                                 val active = g == selGov
                                 Box(
                                     modifier = Modifier
                                         .clip(CircleShape)
-                                        .background(if (active) col.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f))
-                                        .border(1.dp, if (active) col else Color.White.copy(alpha = 0.18f), CircleShape)
+                                        .background(
+                                            if (active) col.copy(alpha = 0.25f)
+                                            else Color.White.copy(alpha = 0.06f)
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (active) col else Color.White.copy(alpha = 0.18f),
+                                            CircleShape
+                                        )
                                         .clickable {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             dirty = true
@@ -1356,12 +1830,20 @@ private fun TuningScreen(
                                         }
                                         .padding(horizontal = 10.dp, vertical = 5.dp)
                                 ) {
-                                    Text(g, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (active) TextBright else TextSub)
+                                    Text(
+                                        g,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (active) TextBright else TextSub
+                                    )
                                 }
                             }
                         }
                         Spacer(Modifier.height(10.dp))
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             Button(
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1369,8 +1851,17 @@ private fun TuningScreen(
                                     minIdx = maxIdx
                                 },
                                 modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.12f), contentColor = TextBright)
-                            ) { Text("对齐上限锁定", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color.White.copy(alpha = 0.12f),
+                                    contentColor = TextBright
+                                )
+                            ) {
+                                Text(
+                                    "对齐上限锁定",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
 
                             Button(
                                 onClick = {
@@ -1381,9 +1872,16 @@ private fun TuningScreen(
                                     onApplyCluster(c.name, fMin, fMax, selGov)
                                 },
                                 modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(containerColor = if (dirty) AmberNeon else CyanNeon, contentColor = Color.Black)
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (dirty) AmberNeon else CyanNeon,
+                                    contentColor = Color.Black
+                                )
                             ) {
-                                Text(if (dirty) "应用本簇 *" else "应用本簇", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    if (dirty) "应用本簇 *" else "应用本簇",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }
@@ -1396,8 +1894,12 @@ private fun TuningScreen(
                 val g = snapshot.gpu
                 val freqs = g.availFreqsHz
                 var dirty by remember { mutableStateOf(false) }
-                var minIdx by remember { mutableIntStateOf(freqs.indexOf(g.minHz).coerceAtLeast(0)) }
-                var maxIdx by remember { mutableIntStateOf(freqs.indexOf(g.maxHz).coerceAtLeast(freqs.lastIndex)) }
+                var minIdx by remember {
+                    mutableIntStateOf(freqs.indexOf(g.minHz).coerceAtLeast(0))
+                }
+                var maxIdx by remember {
+                    mutableIntStateOf(freqs.indexOf(g.maxHz).coerceAtLeast(freqs.lastIndex))
+                }
                 var selGov by remember { mutableStateOf(g.gov) }
 
                 LaunchedEffect(g.minHz, g.maxHz, g.gov) {
@@ -1409,15 +1911,37 @@ private fun TuningScreen(
                 }
 
                 GlassCard(glowAccent = if (dirty) AmberNeon else null) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Column {
-                            Text("${snapshot.gpuModel.ifEmpty { "GPU" }} 三通道调控", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                            Text("${g.minHz / 1_000_000L}-${g.maxHz / 1_000_000L} MHz · ${g.gov.ifEmpty { "default" }}", fontSize = 11.sp, color = TextDim)
+                            Text(
+                                "${snapshot.gpuModel.ifEmpty { "GPU" }} 三通道调控",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextBright
+                            )
+                            Text(
+                                "${g.minHz / 1_000_000L}-${g.maxHz / 1_000_000L} MHz · ${g.gov.ifEmpty { "default" }}",
+                                fontSize = 11.sp,
+                                color = TextDim
+                            )
                         }
-                        Text("${g.curHz / 1_000_000L} MHz", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = AmberNeon)
+                        Text(
+                            "${g.curHz / 1_000_000L} MHz",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = AmberNeon
+                        )
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text("GPU 最小频率: ${freqs.getOrElse(minIdx) { g.minHz } / 1_000_000L} MHz", fontSize = 11.5.sp, color = TextSub)
+                    Text(
+                        "GPU 最小频率: ${freqs.getOrElse(minIdx) { g.minHz } / 1_000_000L} MHz",
+                        fontSize = 11.5.sp,
+                        color = TextSub
+                    )
                     Slider(
                         value = minIdx.toFloat(),
                         onValueChange = {
@@ -1427,9 +1951,17 @@ private fun TuningScreen(
                         },
                         valueRange = 0f..freqs.lastIndex.coerceAtLeast(1).toFloat(),
                         enabled = freqs.size > 1,
-                        colors = SliderDefaults.colors(thumbColor = AmberNeon, activeTrackColor = AmberNeon, inactiveTrackColor = Color.White.copy(alpha = 0.16f))
+                        colors = SliderDefaults.colors(
+                            thumbColor = AmberNeon,
+                            activeTrackColor = AmberNeon,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                        )
                     )
-                    Text("GPU 最大频率: ${freqs.getOrElse(maxIdx) { g.maxHz } / 1_000_000L} MHz", fontSize = 11.5.sp, color = TextSub)
+                    Text(
+                        "GPU 最大频率: ${freqs.getOrElse(maxIdx) { g.maxHz } / 1_000_000L} MHz",
+                        fontSize = 11.5.sp,
+                        color = TextSub
+                    )
                     Slider(
                         value = maxIdx.toFloat(),
                         onValueChange = {
@@ -1439,17 +1971,31 @@ private fun TuningScreen(
                         },
                         valueRange = 0f..freqs.lastIndex.coerceAtLeast(1).toFloat(),
                         enabled = freqs.size > 1,
-                        colors = SliderDefaults.colors(thumbColor = AmberNeon, activeTrackColor = AmberNeon, inactiveTrackColor = Color.White.copy(alpha = 0.16f))
+                        colors = SliderDefaults.colors(
+                            thumbColor = AmberNeon,
+                            activeTrackColor = AmberNeon,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                        )
                     )
                     if (g.availGovs.isNotEmpty()) {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             g.availGovs.forEach { gov ->
                                 val active = gov == selGov
                                 Box(
                                     modifier = Modifier
                                         .clip(CircleShape)
-                                        .background(if (active) AmberNeon.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f))
-                                        .border(1.dp, if (active) AmberNeon else Color.White.copy(alpha = 0.18f), CircleShape)
+                                        .background(
+                                            if (active) AmberNeon.copy(alpha = 0.25f)
+                                            else Color.White.copy(alpha = 0.06f)
+                                        )
+                                        .border(
+                                            1.dp,
+                                            if (active) AmberNeon else Color.White.copy(alpha = 0.18f),
+                                            CircleShape
+                                        )
                                         .clickable {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             dirty = true
@@ -1457,7 +2003,12 @@ private fun TuningScreen(
                                         }
                                         .padding(horizontal = 10.dp, vertical = 5.dp)
                                 ) {
-                                    Text(gov, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (active) TextBright else TextSub)
+                                    Text(
+                                        gov,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (active) TextBright else TextSub
+                                    )
                                 }
                             }
                         }
@@ -1467,12 +2018,22 @@ private fun TuningScreen(
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             dirty = false
-                            onApplyGpu(freqs.getOrElse(minIdx) { g.minHz }, freqs.getOrElse(maxIdx) { g.maxHz }, selGov)
+                            onApplyGpu(
+                                freqs.getOrElse(minIdx) { g.minHz },
+                                freqs.getOrElse(maxIdx) { g.maxHz },
+                                selGov
+                            )
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = if (dirty) AmberNeon else CyanNeon, contentColor = Color.Black)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (dirty) AmberNeon else CyanNeon,
+                            contentColor = Color.Black
+                        )
                     ) {
-                        Text(if (dirty) "应用 GPU *" else "应用 GPU", fontWeight = FontWeight.Bold)
+                        Text(
+                            if (dirty) "应用 GPU *" else "应用 GPU",
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
@@ -1495,93 +2056,197 @@ private fun KernelScreen(
     ) {
         item {
             GlassCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("UAG / WALT 响应延迟", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                    Text("${snapshot.rateLimitUs} µs", fontSize = 13.sp, color = CyanNeon, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "UAG / WALT 响应延迟",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextBright
+                    )
+                    Text(
+                        "${snapshot.rateLimitUs} µs",
+                        fontSize = 13.sp,
+                        color = CyanNeon,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Spacer(Modifier.height(10.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(500 to "500µs 极速", 1000 to "1000µs 均衡", 4000 to "4000µs 省电").forEach { (v, txt) ->
-                        val active = snapshot.rateLimitUs == v.toString()
-                        Button(
-                            onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSetRateLimit(v) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (active) CyanNeon.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.10f),
-                                contentColor = TextBright
-                            )
-                        ) { Text(txt, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(500 to "500µs 极速", 1000 to "1000µs 均衡", 4000 to "4000µs 省电")
+                        .forEach { (v, txt) ->
+                            val active = snapshot.rateLimitUs == v.toString()
+                            Button(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSetRateLimit(v)
+                                },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (active) {
+                                        CyanNeon.copy(alpha = 0.28f)
+                                    } else {
+                                        Color.White.copy(alpha = 0.10f)
+                                    },
+                                    contentColor = TextBright
+                                )
+                            ) {
+                                Text(txt, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                 }
             }
         }
         item {
             GlassCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("前台 Uclamp 算力保底", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                    Text("${snapshot.uclampMinPct}%", fontSize = 13.sp, color = VioletNeon, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "前台 Uclamp 算力保底",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextBright
+                    )
+                    Text(
+                        "${snapshot.uclampMinPct}%",
+                        fontSize = 13.sp,
+                        color = VioletNeon,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Spacer(Modifier.height(10.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(0 to "0% 原厂", 20 to "20% 丝滑", 45 to "45% 游戏").forEach { (v, txt) ->
-                        val active = snapshot.uclampMinPct.startsWith(v.toString())
-                        Button(
-                            onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSetUclamp(v) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (active) VioletNeon.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.10f),
-                                contentColor = TextBright
-                            )
-                        ) { Text(txt, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(0 to "0% 原厂", 20 to "20% 丝滑", 45 to "45% 游戏")
+                        .forEach { (v, txt) ->
+                            val active = snapshot.uclampMinPct.startsWith(v.toString())
+                            Button(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSetUclamp(v)
+                                },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (active) {
+                                        VioletNeon.copy(alpha = 0.28f)
+                                    } else {
+                                        Color.White.copy(alpha = 0.10f)
+                                    },
+                                    contentColor = TextBright
+                                )
+                            ) {
+                                Text(txt, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                 }
             }
         }
         item {
             GlassCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("UFS 闪存预读缓存", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                    Text("${snapshot.ioReadAheadKb} KB", fontSize = 13.sp, color = MintNeon, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "UFS 闪存预读缓存",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextBright
+                    )
+                    Text(
+                        "${snapshot.ioReadAheadKb} KB",
+                        fontSize = 13.sp,
+                        color = MintNeon,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Spacer(Modifier.height(10.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(128 to "128 KB", 512 to "512 KB", 1024 to "1024 KB").forEach { (v, txt) ->
-                        val active = snapshot.ioReadAheadKb == v.toString()
-                        Button(
-                            onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSetIo(v) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (active) MintNeon.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.10f),
-                                contentColor = TextBright
-                            )
-                        ) { Text(txt, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(128 to "128 KB", 512 to "512 KB", 1024 to "1024 KB")
+                        .forEach { (v, txt) ->
+                            val active = snapshot.ioReadAheadKb == v.toString()
+                            Button(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSetIo(v)
+                                },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (active) {
+                                        MintNeon.copy(alpha = 0.28f)
+                                    } else {
+                                        Color.White.copy(alpha = 0.10f)
+                                    },
+                                    contentColor = TextBright
+                                )
+                            ) {
+                                Text(txt, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                 }
             }
         }
         item {
             GlassCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("TCP 网络拥塞控制算法", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                    Text(snapshot.tcpCc, fontSize = 13.sp, color = AmberNeon, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "TCP 网络拥塞控制算法",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextBright
+                    )
+                    Text(
+                        snapshot.tcpCc,
+                        fontSize = 13.sp,
+                        color = AmberNeon,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Spacer(Modifier.height(10.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("bbr" to "BBR 极速低延迟", "cubic" to "Cubic 默认稳态").forEach { (algo, txt) ->
-                        val active = snapshot.tcpCc == algo
-                        Button(
-                            onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSetTcp(algo) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (active) AmberNeon.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.10f),
-                                contentColor = TextBright
-                            )
-                        ) { Text(txt, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("bbr" to "BBR 极速低延迟", "cubic" to "Cubic 默认稳态")
+                        .forEach { (algo, txt) ->
+                            val active = snapshot.tcpCc == algo
+                            Button(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSetTcp(algo)
+                                },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (active) {
+                                        AmberNeon.copy(alpha = 0.28f)
+                                    } else {
+                                        Color.White.copy(alpha = 0.10f)
+                                    },
+                                    contentColor = TextBright
+                                )
+                            ) {
+                                Text(txt, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                 }
             }
         }
@@ -1611,43 +2276,106 @@ private fun GuardScreen(
     ) {
         item {
             GlassCard(glowAccent = MintNeon.copy(alpha = 0.45f)) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MintNeon, modifier = Modifier.size(18.dp))
+                        Icon(
+                            Icons.Rounded.VerifiedUser,
+                            contentDescription = null,
+                            tint = MintNeon,
+                            modifier = Modifier.size(18.dp)
+                        )
                         Spacer(Modifier.width(6.dp))
-                        Text("授权状态", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                        Text(
+                            "授权状态",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextBright
+                        )
                     }
-                    Text(licenseInfo.tierLabel, fontSize = 11.5.sp, color = MintNeon, fontWeight = FontWeight.Bold)
+                    Text(
+                        licenseInfo.tierLabel,
+                        fontSize = 11.5.sp,
+                        color = MintNeon,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Spacer(Modifier.height(6.dp))
-                Text(countdownText, fontSize = 13.5.sp, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace, color = AmberNeon)
+                Text(
+                    countdownText,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontFamily = FontFamily.Monospace,
+                    color = AmberNeon
+                )
                 Spacer(Modifier.height(4.dp))
-                Text("设备码: $machineCode", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = CyanNeon)
-                Text("当前版本: v${BuildConfig.VERSION_NAME} · 云端自动同步中", fontSize = 10.5.sp, color = TextDim)
+                Text(
+                    "设备码: $machineCode",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = CyanNeon
+                )
+                Text(
+                    "当前版本: v${BuildConfig.VERSION_NAME} · 云端自动同步中",
+                    fontSize = 10.5.sp,
+                    color = TextDim
+                )
                 Spacer(Modifier.height(10.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(
                         onClick = onReplayOnboarding,
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.12f), contentColor = TextBright)
-                    ) { Text("重看引导", fontSize = 11.5.sp) }
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White.copy(alpha = 0.12f),
+                            contentColor = TextBright
+                        )
+                    ) {
+                        Text("重看引导", fontSize = 11.5.sp)
+                    }
                     Button(
                         onClick = onRevokeLicense,
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = RoseNeon.copy(alpha = 0.22f), contentColor = Color(0xFFFECACA))
-                    ) { Text("锁定授权", fontSize = 11.5.sp) }
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = RoseNeon.copy(alpha = 0.22f),
+                            contentColor = Color(0xFFFECACA)
+                        )
+                    ) {
+                        Text("锁定授权", fontSize = 11.5.sp)
+                    }
                 }
             }
         }
 
         item {
             GlassCard {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("ColorOS 守护进程哨兵", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
-                    Text("${snapshot.daemons.size} 个活跃", fontSize = 11.sp, color = AmberNeon, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "ColorOS 守护进程哨兵",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextBright
+                    )
+                    Text(
+                        "${snapshot.daemons.size} 个活跃",
+                        fontSize = 11.sp,
+                        color = AmberNeon,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Spacer(Modifier.height(10.dp))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     snapshot.daemons.forEach { d ->
                         Box(
                             modifier = Modifier
@@ -1656,7 +2384,12 @@ private fun GuardScreen(
                                 .border(1.dp, AmberNeon.copy(alpha = 0.40f), RoundedCornerShape(8.dp))
                                 .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {
-                            Text(d, fontSize = 11.sp, color = Color(0xFFFDE68A), fontWeight = FontWeight.Medium)
+                            Text(
+                                d,
+                                fontSize = 11.sp,
+                                color = Color(0xFFFDE68A),
+                                fontWeight = FontWeight.Medium
+                            )
                         }
                     }
                 }
@@ -1664,26 +2397,57 @@ private fun GuardScreen(
         }
         item {
             GlassCard {
-                Text("安全兜底保护", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
+                Text(
+                    "安全兜底保护",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextBright
+                )
                 Spacer(Modifier.height(10.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(
                         onClick = onRestoreStock,
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = RoseNeon.copy(alpha = 0.26f), contentColor = Color(0xFFFECACA))
-                    ) { Text("恢复出厂默认", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = RoseNeon.copy(alpha = 0.26f),
+                            contentColor = Color(0xFFFECACA)
+                        )
+                    ) {
+                        Text("恢复出厂默认", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
                     Button(
                         onClick = onToggleSafeMode,
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = AmberNeon.copy(alpha = 0.26f), contentColor = Color(0xFFFDE68A))
-                    ) { Text(if (snapshot.safeMode) "关闭安全模式" else "开启安全模式", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AmberNeon.copy(alpha = 0.26f),
+                            contentColor = Color(0xFFFDE68A)
+                        )
+                    ) {
+                        Text(
+                            if (snapshot.safeMode) "关闭安全模式" else "开启安全模式",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Button(
                     onClick = onCopyDiag,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.12f), contentColor = TextBright)
-                ) { Text("复制设备硬件信息", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White.copy(alpha = 0.12f),
+                        contentColor = TextBright
+                    )
+                ) {
+                    Text(
+                        "复制设备硬件信息",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
         item {
@@ -1699,14 +2463,21 @@ private fun GuardScreen(
             val funnelDigest = remember(countdownText) {
                 CommercialFunnelTracker.exportFunnelDigest(guardCtx)
             }
-            val bm = remember { guardCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager }
+            val bm = remember {
+                guardCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            }
             val battPct = remember(snapshot.battVoltV) {
-                runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100 }.getOrDefault(100)
+                runCatching {
+                    bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+                }.getOrDefault(100)
             }
             val hbSec = QuotaBudgetManager.recommendedHeartbeatMs(guardCtx, battPct) / 1000L
-            val selfHealDiag = remember(cloudStatus.syncLatencyMs) { CloudFaultSimulator.runSelfHealingCheck() }
+            val selfHealDiag = remember(cloudStatus.syncLatencyMs) {
+                CloudFaultSimulator.runSelfHealingCheck()
+            }
             var replayHint by remember { mutableStateOf("") }
             val guardScope = rememberCoroutineScope()
+
             LiquidGlassCard(
                 palette = activePalette,
                 glowAccent = activePalette.accentCyan
@@ -1716,16 +2487,35 @@ private fun GuardScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Op12VectorArt.BrandLogoMark(palette = activePalette, modifier = Modifier.size(30.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Op12VectorArt.BrandLogoMark(
+                            palette = activePalette,
+                            modifier = Modifier.size(30.dp)
+                        )
                         Column {
-                            Text("商业可靠性与额度看板", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = activePalette.textPrimary)
-                            Text("自适应心跳 ${hbSec}s · $selfHealDiag · 漏斗 $funnelDigest", fontSize = 10.5.sp, color = activePalette.textMuted)
+                            Text(
+                                "商业可靠性与额度看板",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = activePalette.textPrimary
+                            )
+                            Text(
+                                "自适应心跳 ${hbSec}s · $selfHealDiag · 漏斗 $funnelDigest",
+                                fontSize = 10.5.sp,
+                                color = activePalette.textMuted
+                            )
                         }
                     }
                     StatusPillBadge(
                         label = if (cloudStatus.online) "在线" else "离线",
-                        accent = if (cloudStatus.online) activePalette.accentMint else activePalette.accentRose,
+                        accent = if (cloudStatus.online) {
+                            activePalette.accentMint
+                        } else {
+                            activePalette.accentRose
+                        },
                         palette = activePalette,
                         pulse = cloudStatus.online
                     )
@@ -1733,20 +2523,53 @@ private fun GuardScreen(
                 Spacer(Modifier.height(10.dp))
                 AdaptiveTwoPaneLayout(
                     pane1 = {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("今日云端请求", fontSize = 12.sp, color = activePalette.textSecondary)
-                            Text("$reqUsed 次 (304 省 $saved304)", style = Op12Tokens.TabularMetricStyle.copy(fontSize = 12.sp, color = activePalette.accentCyan))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "今日云端请求",
+                                fontSize = 12.sp,
+                                color = activePalette.textSecondary
+                            )
+                            Text(
+                                "$reqUsed 次 (304 省 $saved304)",
+                                style = Op12Tokens.TabularMetricStyle.copy(
+                                    fontSize = 12.sp,
+                                    color = activePalette.accentCyan
+                                )
+                            )
                         }
                     },
                     pane2 = {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("离线待补发队列", fontSize = 12.sp, color = activePalette.textSecondary)
-                            Text("$pendingOffline 条 · 通道 ${CloudCircuitRegistry.snapshotAll().size}", style = Op12Tokens.TabularMetricStyle.copy(fontSize = 12.sp, color = if (pendingOffline == 0) activePalette.accentMint else activePalette.accentAmber))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "离线待补发队列",
+                                fontSize = 12.sp,
+                                color = activePalette.textSecondary
+                            )
+                            Text(
+                                "$pendingOffline 条 · 通道 ${CloudCircuitRegistry.snapshotAll().size}",
+                                style = Op12Tokens.TabularMetricStyle.copy(
+                                    fontSize = 12.sp,
+                                    color = if (pendingOffline == 0) {
+                                        activePalette.accentMint
+                                    } else {
+                                        activePalette.accentAmber
+                                    }
+                                )
+                            )
                         }
                     }
                 )
                 Spacer(Modifier.height(10.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     CommercialActionButton(
                         text = if (useLightCard) "切换深色质感" else "预览浅色质感",
                         palette = activePalette,
@@ -1758,14 +2581,24 @@ private fun GuardScreen(
                         palette = activePalette,
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            CommercialFunnelTracker.track(guardCtx, ClientFunnelEvent.RENEW_CLICK, countdownText)
+                            CommercialFunnelTracker.track(
+                                guardCtx,
+                                ClientFunnelEvent.RENEW_CLICK,
+                                countdownText
+                            )
                             if (pendingOffline > 0) {
                                 guardScope.launch {
                                     val cached = LicenseGuard.getCachedTelemetry(guardCtx)
                                     val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
                                     val tKey = cloudStatus.policy.telemetryAnonKey.ifBlank { cached.second }
                                     val mc = LicenseGuard.getMachineCode(guardCtx)
-                                    val flushed = OfflineQueueAutoReplay.flushPending(guardCtx, tUrl, tKey, licenseInfo, mc)
+                                    val flushed = OfflineQueueAutoReplay.flushPending(
+                                        guardCtx,
+                                        tUrl,
+                                        tKey,
+                                        licenseInfo,
+                                        mc
+                                    )
                                     replayHint = "已自动补发 $flushed 条离线记录"
                                 }
                             }
@@ -1791,9 +2624,11 @@ private fun GuardScreen(
                             snapshotSummary = "${snapshot.model}/CPU=${snapshot.cpuTempC}C",
                             logsText = logText
                         )
-                        LocalClipboardManager.current.let { /* handled via onCopyDiag fallback */ }
-                        val cm = guardCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("op12_diag", bundle))
+                        val cm = guardCtx.getSystemService(Context.CLIPBOARD_SERVICE)
+                            as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(
+                            android.content.ClipData.newPlainText("op12_diag", bundle)
+                        )
                         replayHint = "已复制脱敏诊断包 (可发给客服快速排障)"
                     }
                 )
@@ -1804,15 +2639,30 @@ private fun GuardScreen(
             var faqExpanded by remember { mutableStateOf(false) }
             LiquidGlassCard(palette = faqPalette) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().clickable { faqExpanded = !faqExpanded },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { faqExpanded = !faqExpanded },
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("套餐权益与自助知识库 (FAQ)", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = faqPalette.textPrimary)
-                    Text(if (faqExpanded) "收起" else "展开", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = faqPalette.accentCyan)
+                    Text(
+                        "套餐权益与自助知识库 (FAQ)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = faqPalette.textPrimary
+                    )
+                    Text(
+                        if (faqExpanded) "收起" else "展开",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = faqPalette.accentCyan
+                    )
                 }
                 AnimatedVisibility(visible = faqExpanded) {
-                    Column(modifier = Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        modifier = Modifier.padding(top = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         SupportKnowledgeBase.allItems().forEach { faq ->
                             Column(
                                 modifier = Modifier
@@ -1822,9 +2672,22 @@ private fun GuardScreen(
                                     .padding(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
-                                Text(faq.title, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = faqPalette.accentCyan)
-                                Text("现象：${faq.symptom}", fontSize = 10.5.sp, color = faqPalette.textMuted)
-                                Text("建议：${faq.fix}", fontSize = 11.sp, color = faqPalette.textSecondary)
+                                Text(
+                                    faq.title,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = faqPalette.accentCyan
+                                )
+                                Text(
+                                    "现象：${faq.symptom}",
+                                    fontSize = 10.5.sp,
+                                    color = faqPalette.textMuted
+                                )
+                                Text(
+                                    "建议：${faq.fix}",
+                                    fontSize = 11.sp,
+                                    color = faqPalette.textSecondary
+                                )
                             }
                         }
                     }
@@ -1844,13 +2707,19 @@ private fun FluidSyncPill(
     val pulse by inf.animateFloat(
         initialValue = 0.85f,
         targetValue = 1.35f,
-        animationSpec = infiniteRepeatable(tween(1400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        animationSpec = infiniteRepeatable(
+            tween(1400, easing = FastOutSlowInEasing),
+            RepeatMode.Reverse
+        ),
         label = "pulse"
     )
     val spin by inf.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        animationSpec = infiniteRepeatable(
+            tween(1100, easing = LinearEasing),
+            RepeatMode.Restart
+        ),
         label = "spin"
     )
     val dotColor = when {
@@ -1876,7 +2745,10 @@ private fun FluidSyncPill(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.size(13.dp)) {
                     if (cloudStatus.online) {
                         Box(
@@ -1896,8 +2768,14 @@ private fun FluidSyncPill(
                     )
                 }
                 Spacer(Modifier.width(7.dp))
-                val srcLabel = cloudStatus.timeSource.ifBlank { if (cloudStatus.online) "多通道并发" else "离线核验" }
-                val msLabel = if (cloudStatus.syncLatencyMs > 0L) " · ${cloudStatus.syncLatencyMs}ms" else ""
+                val srcLabel = cloudStatus.timeSource.ifBlank {
+                    if (cloudStatus.online) "多通道并发" else "离线核验"
+                }
+                val msLabel = if (cloudStatus.syncLatencyMs > 0L) {
+                    " · ${cloudStatus.syncLatencyMs}ms"
+                } else {
+                    ""
+                }
                 val rtLabel = if (cloudStatus.realtimeChannelOk) " · 实时直连" else ""
                 Text(
                     text = "流体云 · $srcLabel$msLabel$rtLabel",
@@ -1907,7 +2785,10 @@ private fun FluidSyncPill(
                     maxLines = 1
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
                     contentDescription = "刷新云端",
@@ -1926,7 +2807,10 @@ private fun FluidSyncPill(
             }
         }
         AnimatedVisibility(visible = expanded) {
-            Column(modifier = Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(
+                modifier = Modifier.padding(top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 Text(
                     text = "内置四线并发：Upstash 直连 · CF Workers · Gitee 镜像 · GitHub 主库",
                     fontSize = 10.sp,
@@ -1938,7 +2822,11 @@ private fun FluidSyncPill(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (cloudStatus.online) "状态: 在线竞速已锚定 (${cloudStatus.syncLatencyMs}ms)" else "状态: 待重连 (${cloudStatus.error.ifBlank { "离线" }})",
+                        text = if (cloudStatus.online) {
+                            "状态: 在线竞速已锚定 (${cloudStatus.syncLatencyMs}ms)"
+                        } else {
+                            "状态: 待重连 (${cloudStatus.error.ifBlank { "离线" }})"
+                        },
                         fontSize = 10.sp,
                         color = dotColor,
                         fontWeight = FontWeight.Medium
@@ -1962,10 +2850,6 @@ private fun FluidSyncPill(
 
 // ==================== PHASE 1 DESIGN SYSTEM (MERGED) ====================
 
-/**
- * OP12 Governor Pro — Commercial Flagship Design System (Phase 1)
- * 对标 iOS 18 / ColorOS 17 流体质感：完整语义令牌、暗/亮双主题、自绘矢量图标库、物理弹簧动效、全状态组件与无障碍适配
- */
 @Immutable
 data class Op12ThemePalette(
     val isDark: Boolean,
@@ -2087,9 +2971,6 @@ enum class VectorIconType {
 }
 
 object Op12VectorArt {
-    /**
-     * 自绘统一品牌 Logo（24dp 网格，双色能量核心 + 流体环）
-     */
     @Composable
     fun BrandLogoMark(
         palette: Op12ThemePalette,
@@ -2113,13 +2994,15 @@ object Op12VectorArt {
                 lineTo(w * 0.51f, h * 0.45f)
                 close()
             }
-            drawPath(bolt, brush = Brush.verticalGradient(listOf(palette.accentCyan, palette.accentMint)))
+            drawPath(
+                bolt,
+                brush = Brush.verticalGradient(
+                    listOf(palette.accentCyan, palette.accentMint)
+                )
+            )
         }
     }
 
-    /**
-     * 自绘统一状态矢量图标（24dp 网格、2dp 等比线宽、圆角端点、双色语义）
-     */
     @Composable
     fun StatusVectorIcon(
         type: VectorIconType,
@@ -2144,15 +3027,37 @@ object Op12VectorArt {
                         lineTo(w * 0.44f, h * 0.68f)
                         lineTo(w * 0.74f, h * 0.34f)
                     }
-                    drawPath(p, color = tint, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    drawPath(
+                        p,
+                        color = tint,
+                        style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
                 }
                 VectorIconType.WARNING, VectorIconType.WEAK_NET -> {
-                    drawLine(tint, Offset(w * 0.5f, h * 0.28f), Offset(w * 0.5f, h * 0.56f), sw, StrokeCap.Round)
+                    drawLine(
+                        tint,
+                        Offset(w * 0.5f, h * 0.28f),
+                        Offset(w * 0.5f, h * 0.56f),
+                        sw,
+                        StrokeCap.Round
+                    )
                     drawCircle(tint, radius = sw * 0.65f, center = Offset(w * 0.5f, h * 0.72f))
                 }
                 VectorIconType.OFFLINE, VectorIconType.BANNED, VectorIconType.EXPIRED -> {
-                    drawLine(tint, Offset(w * 0.33f, h * 0.33f), Offset(w * 0.67f, h * 0.67f), sw, StrokeCap.Round)
-                    drawLine(tint, Offset(w * 0.67f, h * 0.33f), Offset(w * 0.33f, h * 0.67f), sw, StrokeCap.Round)
+                    drawLine(
+                        tint,
+                        Offset(w * 0.33f, h * 0.33f),
+                        Offset(w * 0.67f, h * 0.67f),
+                        sw,
+                        StrokeCap.Round
+                    )
+                    drawLine(
+                        tint,
+                        Offset(w * 0.67f, h * 0.33f),
+                        Offset(w * 0.33f, h * 0.67f),
+                        sw,
+                        StrokeCap.Round
+                    )
                 }
                 VectorIconType.EMPTY_RADAR -> {
                     drawCircle(tint, radius = w * 0.28f, style = Stroke(sw * 0.85f))
@@ -2162,9 +3067,6 @@ object Op12VectorArt {
         }
     }
 
-    /**
-     * 自绘空状态 / 离线雷达矢量插画
-     */
     @Composable
     fun EmptyStateIllustration(
         palette: Op12ThemePalette,
@@ -2174,7 +3076,9 @@ object Op12VectorArt {
             val w = size.width
             val h = size.height
             drawCircle(
-                brush = Brush.radialGradient(listOf(palette.accentCyan.copy(alpha = 0.22f), Color.Transparent)),
+                brush = Brush.radialGradient(
+                    listOf(palette.accentCyan.copy(alpha = 0.22f), Color.Transparent)
+                ),
                 radius = w * 0.48f
             )
             drawCircle(
@@ -2293,14 +3197,21 @@ fun StatusPillBadge(
     val dotScale by inf.animateFloat(
         initialValue = 0.85f,
         targetValue = 1.25f,
-        animationSpec = infiniteRepeatable(tween(1100, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        animationSpec = infiniteRepeatable(
+            tween(1100, easing = FastOutSlowInEasing),
+            RepeatMode.Reverse
+        ),
         label = "dotScale"
     )
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(Op12Tokens.RadiusPill))
             .background(accent.copy(alpha = if (palette.isDark) 0.18f else 0.12f))
-            .border(0.75.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(Op12Tokens.RadiusPill))
+            .border(
+                0.75.dp,
+                accent.copy(alpha = 0.45f),
+                RoundedCornerShape(Op12Tokens.RadiusPill)
+            )
             .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -2331,11 +3242,18 @@ fun SkeletonShimmerBox(
     val phase by inf.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart),
+        animationSpec = infiniteRepeatable(
+            tween(1200, easing = LinearEasing),
+            RepeatMode.Restart
+        ),
         label = "shimmerPhase"
     )
     val brush = Brush.linearGradient(
-        colors = listOf(palette.shimmerBase, palette.shimmerHighlight, palette.shimmerBase),
+        colors = listOf(
+            palette.shimmerBase,
+            palette.shimmerHighlight,
+            palette.shimmerBase
+        ),
         start = Offset(phase * 400f - 200f, 0f),
         end = Offset(phase * 400f + 200f, 200f)
     )
@@ -2358,20 +3276,30 @@ fun EmptyOrErrorStateCard(
 ) {
     LiquidGlassCard(palette = palette, modifier = modifier) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (iconType == VectorIconType.EMPTY_RADAR) {
                 Op12VectorArt.EmptyStateIllustration(palette = palette)
             } else {
-                Op12VectorArt.StatusVectorIcon(type = iconType, palette = palette, modifier = Modifier.size(44.dp))
+                Op12VectorArt.StatusVectorIcon(
+                    type = iconType,
+                    palette = palette,
+                    modifier = Modifier.size(44.dp)
+                )
             }
             Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
             Text(subtitle, fontSize = 12.5.sp, color = palette.textSecondary)
             if (actionLabel != null && onAction != null) {
                 Spacer(Modifier.height(4.dp))
-                CommercialActionButton(text = actionLabel, palette = palette, onClick = onAction)
+                CommercialActionButton(
+                    text = actionLabel,
+                    palette = palette,
+                    onClick = onAction
+                )
             }
         }
     }
@@ -2386,8 +3314,11 @@ fun StaggeredEntrance(
     LaunchedEffect(Unit) { shown = true }
     AnimatedVisibility(
         visible = shown,
-        enter = fadeIn(tween(240, delayMillis = (index.coerceAtMost(8)) * 35)) +
-            slideInVertically(tween(260, delayMillis = (index.coerceAtMost(8)) * 35)) { it / 6 }
+        enter = fadeIn(
+            tween(240, delayMillis = (index.coerceAtMost(8)) * 35)
+        ) + slideInVertically(
+            tween(260, delayMillis = (index.coerceAtMost(8)) * 35)
+        ) { it / 6 }
     ) {
         content()
     }
