@@ -17,19 +17,19 @@
     "D09D482E",
     "443668C8"
   ],
-  "updatedAt": 1797447340,
+  "updatedAt": 1797447357,
   "telemetryUrl": "https:\/\/alert-grubworm-255364.upstash.io|gitee:\/\/choujipaizhenghao\/op12|https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev",
   "telemetryAnonKey": "gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA|caa64551b99a623f6b315ddfe42cb177|gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA",
   "updateEnabled": false,
   "expOverrides": {
-    "OP12-73BE-978B-B325-B7": 1797537142,
+    "OP12-73BE-978B-B325-B7": 1797447957,
     "5ADFF241": 1800962375,
     "7E0758D2": 601798058567,
     "D09D482E": 1798059186,
     "443668C8": 48000001797973696,
     "A07142EE": 1797443387,
     "OP12-14A6-F452-CCFF-18": 1797389267,
-    "D9418FCC": 1797389267
+    "D9418FCC": 1797447957
   },
   "pausedNonces": [],
   "hiddenMachines": [],
