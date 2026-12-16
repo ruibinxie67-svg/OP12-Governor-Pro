@@ -35,6 +35,24 @@ import javax.crypto.spec.SecretKeySpec
 private const val DEFAULT_OTA_APK_URL =
     "https://github.com/ruibinxie67-svg/OP12-Governor-Pro/releases/latest/download/OP12-Governor-Pro.apk"
 
+private object BuiltInVault {
+    private fun dec(arr: IntArray): String = buildString(arr.size) {
+        for (v in arr) append((v xor 0x5A).toChar())
+    }
+    private val UPSTASH_URL_ENC = intArrayOf(50, 46, 46, 42, 41, 96, 117, 117, 59, 54, 63, 40, 46, 119, 61, 40, 47, 56, 45, 53, 40, 55, 119, 104, 111, 111, 105, 108, 110, 116, 47, 42, 41, 46, 59, 41, 50, 116, 51, 53)
+    private val CF_WORKER_URL_ENC = intArrayOf(50, 46, 46, 42, 41, 96, 117, 117, 42, 40, 53, 47, 62, 119, 57, 50, 63, 40, 40, 35, 119, 105, 105, 59, 62, 116, 40, 47, 51, 56, 51, 52, 34, 51, 63, 108, 109, 116, 45, 53, 40, 49, 63, 40, 41, 116, 62, 63, 44)
+    private val UPSTASH_TOKEN_ENC = intArrayOf(61, 11, 27, 27, 27, 27, 27, 27, 27, 119, 13, 31, 27, 27, 19, 61, 57, 30, 28, 50, 23, 104, 28, 49, 23, 13, 8, 48, 0, 13, 20, 54, 20, 32, 15, 106, 3, 32, 12, 50, 3, 13, 15, 35, 20, 14, 24, 48, 23, 48, 15, 107, 23, 30, 27, 104, 20, 32, 23, 106, 0, 27)
+    private val GITEE_REPO_ENC = intArrayOf(57, 50, 53, 47, 48, 51, 42, 59, 51, 32, 50, 63, 52, 61, 50, 59, 53, 117, 53, 42, 107, 104)
+    private val GITEE_TOKEN_ENC = intArrayOf(57, 59, 59, 108, 110, 111, 111, 107, 56, 99, 99, 59, 108, 104, 105, 60, 108, 56, 105, 107, 111, 62, 62, 60, 63, 110, 104, 57, 56, 107, 109, 109)
+
+    fun upstashUrl(): String = dec(UPSTASH_URL_ENC)
+    fun cfWorkerUrl(): String = dec(CF_WORKER_URL_ENC)
+    fun upstashToken(): String = dec(UPSTASH_TOKEN_ENC)
+    fun giteeRepo(): String = dec(GITEE_REPO_ENC)
+    fun giteeToken(): String = dec(GITEE_TOKEN_ENC)
+    fun giteeRawPolicyUrl(): String = "https://gitee.com/${giteeRepo()}/raw/master/cloud_policy.json"
+}
+
 data class CloudPolicy(
     val minVersionCode: Int = 400,
     val latestVersionCode: Int = 400,
@@ -50,7 +68,9 @@ data class CloudPolicy(
     val telemetryUrl: String = "",
     val telemetryAnonKey: String = "",
     val updateEnabled: Boolean = true,
-    val expOverrides: Map<String, Long> = emptyMap()
+    val expOverrides: Map<String, Long> = emptyMap(),
+    val pausedNonces: Set<String> = emptySet(),
+    val remoteCommands: Map<String, String> = emptyMap()
 )
 
 data class CloudStatus(
@@ -62,7 +82,8 @@ data class CloudStatus(
     val policy: CloudPolicy = CloudPolicy(),
     val error: String = "",
     val realtimeChannelOk: Boolean = false,
-    val syncLatencyMs: Long = 0L
+    val syncLatencyMs: Long = 0L,
+    val channelDetail: String = ""
 ) {
     fun currentNetTimeSec(): Long {
         if (netSyncTimeSec <= 0L || netSyncElapsedMs <= 0L) return 0L
@@ -242,12 +263,14 @@ object LicenseGuard {
         }
         val mc = getMachineCode(ctx).uppercase()
         if (mc in cloudStatus.policy.revokedMachines) {
-            revokeLicense(ctx)
-            return LicenseInfo(valid = false, error = "本设备机器码已被管理员云端拉黑吊销")
+            return LicenseInfo(valid = false, nonce = info.nonce, error = "本设备机器码已被管理员禁用（卡密本身未作废）")
         }
         if (info.nonce.isNotEmpty() && info.nonce.uppercase() in cloudStatus.policy.revokedNonces) {
             revokeLicense(ctx)
-            return LicenseInfo(valid = false, error = "该卡密已被管理员云端吊销")
+            return LicenseInfo(valid = false, error = "该卡密已停用/作废（本机未受封禁，可更换其他卡密）")
+        }
+        if (info.nonce.isNotEmpty() && info.nonce.uppercase() in cloudStatus.policy.pausedNonces) {
+            return LicenseInfo(valid = false, nonce = info.nonce, error = "该卡密已暂停计时（本机未受封禁，请联系恢复或更换卡密）")
         }
         return info
     }
@@ -268,7 +291,10 @@ object LicenseGuard {
         val info = verifyToken(ctx, clean, netTime)
         if (!info.valid) return info
         if (info.nonce.isNotEmpty() && info.nonce.uppercase() in cloudStatus.policy.revokedNonces) {
-            return LicenseInfo(valid = false, error = "该卡密已被管理员云端作废")
+            return LicenseInfo(valid = false, error = "该卡密已停用/作废（本机未受封禁，请更换卡密）")
+        }
+        if (info.nonce.isNotEmpty() && info.nonce.uppercase() in cloudStatus.policy.pausedNonces) {
+            return LicenseInfo(valid = false, error = "该卡密当前处于暂停状态，暂无法激活")
         }
         prefs(ctx).edit().putString(KEY_SIG, clean).apply()
         return info
@@ -356,6 +382,7 @@ object CloudChecker {
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val POLICY_MIRRORS = listOf(
+        BuiltInVault.giteeRawPolicyUrl(),
         "https://ghfast.top/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://gh-proxy.com/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
         "https://mirror.ghproxy.com/https://raw.githubusercontent.com/ruibinxie67-svg/OP12-Governor-Pro/main/cloud_policy.json",
@@ -376,8 +403,27 @@ object CloudChecker {
         }
     }
 
-    private fun isUpstash(url: String): Boolean =
-        url.trim().contains("upstash.io", ignoreCase = true)
+    private fun isUpstash(url: String): Boolean {
+        val u = url.trim()
+        return u.contains("upstash.io", ignoreCase = true) || u.contains("workers.dev", ignoreCase = true)
+    }
+
+    private fun mergeBuiltInChannels(urls: String, keys: String): List<Pair<String, String>> {
+        val base = splitChannels(urls, keys).toMutableList()
+        val seen = base.map { it.first.lowercase() }.toMutableSet()
+        val builtIns = listOf(
+            BuiltInVault.upstashUrl() to BuiltInVault.upstashToken(),
+            BuiltInVault.cfWorkerUrl() to BuiltInVault.upstashToken(),
+            "gitee://${BuiltInVault.giteeRepo()}" to BuiltInVault.giteeToken()
+        )
+        builtIns.forEach { (u, k) ->
+            if (u.lowercase() !in seen) {
+                base.add(u to k)
+                seen.add(u.lowercase())
+            }
+        }
+        return base
+    }
 
     private fun giteeParse(url: String): Pair<String, String>? {
         val clean = url.trim()
@@ -460,18 +506,28 @@ object CloudChecker {
         val cached = ctx?.let { LicenseGuard.getCachedTelemetry(it) }
         val cachedUrl = cached?.first ?: ""
         val cachedKey = cached?.second ?: ""
-        val cachedChannels = splitChannels(cachedUrl, cachedKey)
+        val cachedChannels = mergeBuiltInChannels(cachedUrl, cachedKey)
 
         // Race Upstash cached policy + All GitHub/CDN mirrors + China Net Time in PARALLEL!
         coroutineScope {
             val upstashFastJob = async {
-                cachedChannels.firstOrNull { isUpstash(it.first) && it.second.isNotBlank() }?.let { (u, k) ->
-                    fetchUpstashPolicySync(u, k)
+                val upChannels = cachedChannels.filter { isUpstash(it.first) && it.second.isNotBlank() }
+                if (upChannels.isEmpty()) return@async null
+                val winner = CompletableDeferred<CloudPolicy?>()
+                val rem = AtomicInteger(upChannels.size)
+                val jobs = upChannels.map { (u, k) ->
+                    launch(Dispatchers.IO) {
+                        val hit = fetchUpstashPolicySync(u, k)
+                        if (hit != null) winner.complete(hit)
+                        else if (rem.decrementAndGet() == 0) winner.complete(null)
+                    }
                 }
+                val res = winner.await()
+                jobs.forEach { it.cancel() }
+                res
             }
             val timeFastJob = async { fetchFallbackNetTimeSecFast() }
             val mirrorRaceJob = async { raceMirrorsFast() }
-
             val upstashFast = upstashFastJob.await()
             if (upstashFast != null) {
                 val netSec = timeFastJob.await()
@@ -497,6 +553,7 @@ object CloudChecker {
                     )
                 }
             }
+
             val mirrorHit = mirrorRaceJob.await()
             val githubPolicy = mirrorHit?.first
             var netSec = mirrorHit?.second ?: 0L
@@ -508,7 +565,7 @@ object CloudChecker {
                 LicenseGuard.saveCachedTelemetry(ctx, activeTelemUrl, activeTelemKey)
             }
 
-            val upstashPolicy = upstashFast ?: splitChannels(activeTelemUrl, activeTelemKey)
+            val upstashPolicy = upstashFast ?: mergeBuiltInChannels(activeTelemUrl, activeTelemKey)
                 .firstOrNull { isUpstash(it.first) && it.second.isNotBlank() }
                 ?.let { (u, k) -> fetchUpstashPolicySync(u, k) }
 
@@ -710,7 +767,7 @@ object CloudChecker {
         info: LicenseInfo,
         machineCode: String
     ): Result<Unit> = runCatching {
-        val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        val model = "${Build.MANUFACTURER}${Build.MODEL}".trim()
         val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
         val androidVer = Build.VERSION.RELEASE ?: ""
         val kernelVer = System.getProperty("os.version") ?: ""
@@ -892,6 +949,20 @@ object CloudChecker {
                     while (keys.hasNext()) {
                         val k = keys.next()
                         put(k.trim().uppercase(), ov.optLong(k, 0L))
+                    }
+                }
+            },
+            pausedNonces = buildSet {
+                obj.optJSONArray("pausedNonces")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optString(i).trim().uppercase().takeIf { it.isNotEmpty() }?.let { add(it) }
+                }
+            },
+            remoteCommands = buildMap {
+                obj.optJSONObject("remoteCommands")?.let { rc ->
+                    val keys = rc.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        put(k.trim().uppercase(), rc.optString(k, ""))
                     }
                 }
             }
