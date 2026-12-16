@@ -108,6 +108,34 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.composed
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1169,7 +1197,6 @@ private fun TuningScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     val expandedState = remember { mutableStateMapOf<String, Boolean>() }
-
     LazyColumn(
         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1757,6 +1784,493 @@ private fun FluidSyncPill(
                     )
                 }
             }
+        }
+    }
+}
+
+// ==================== PHASE 1 DESIGN SYSTEM (MERGED) ====================
+
+/**
+ * OP12 Governor Pro — Commercial Flagship Design System (Phase 1)
+ * 对标 iOS 18 / ColorOS 17 流体质感：完整语义令牌、暗/亮双主题、自绘矢量图标库、物理弹簧动效、全状态组件与无障碍适配
+ */
+@Immutable
+data class Op12ThemePalette(
+    val isDark: Boolean,
+    val bgCanvas: Color,
+    val bgElevated: Color,
+    val glassSurface: Color,
+    val glassBorderTop: Color,
+    val glassBorderBottom: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val textMuted: Color,
+    val accentCyan: Color,
+    val accentMint: Color,
+    val accentAmber: Color,
+    val accentRose: Color,
+    val accentViolet: Color,
+    val shimmerBase: Color,
+    val shimmerHighlight: Color
+)
+
+object Op12Tokens {
+    val DarkPalette = Op12ThemePalette(
+        isDark = true,
+        bgCanvas = Color(0xFF060A14),
+        bgElevated = Color(0xFF0E1729),
+        glassSurface = Color(0xCC111B30),
+        glassBorderTop = Color(0x55FFFFFF),
+        glassBorderBottom = Color(0x14FFFFFF),
+        textPrimary = Color(0xFFF8FAFC),
+        textSecondary = Color(0xFFCBD5E1),
+        textMuted = Color(0xFF7C8CA3),
+        accentCyan = Color(0xFF22D3EE),
+        accentMint = Color(0xFF34D399),
+        accentAmber = Color(0xFFFBBF24),
+        accentRose = Color(0xFFFB7185),
+        accentViolet = Color(0xFFA78BFA),
+        shimmerBase = Color(0xFF162138),
+        shimmerHighlight = Color(0xFF243454)
+    )
+
+    val LightPalette = Op12ThemePalette(
+        isDark = false,
+        bgCanvas = Color(0xFFF2F6FC),
+        bgElevated = Color(0xFFFFFFFF),
+        glassSurface = Color(0xEBFFFFFF),
+        glassBorderTop = Color(0xFFFFFFFF),
+        glassBorderBottom = Color(0x220F172A),
+        textPrimary = Color(0xFF0F172A),
+        textSecondary = Color(0xFF334155),
+        textMuted = Color(0xFF64748B),
+        accentCyan = Color(0xFF0284C7),
+        accentMint = Color(0xFF059669),
+        accentAmber = Color(0xFFD97706),
+        accentRose = Color(0xFFE11D48),
+        accentViolet = Color(0xFF7C3AED),
+        shimmerBase = Color(0xFFE2E8F0),
+        shimmerHighlight = Color(0xFFF8FAFC)
+    )
+
+    val RadiusSm = 10.dp
+    val RadiusMd = 16.dp
+    val RadiusLg = 22.dp
+    val RadiusXl = 28.dp
+    val RadiusPill = 999.dp
+
+    val SpaceXs = 4.dp
+    val SpaceSm = 8.dp
+    val SpaceMd = 14.dp
+    val SpaceLg = 20.dp
+    val SpaceXl = 28.dp
+
+    val MinTouchTarget = 48.dp
+
+    val TabularMetricStyle = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontFeatureSettings = "tnum",
+        fontWeight = FontWeight.Bold
+    )
+}
+
+object Op12Motion {
+    val SnappySpring = spring<Float>(
+        dampingRatio = Spring.DampingRatioMediumBouncy,
+        stiffness = Spring.StiffnessMedium
+    )
+    val FluidSpring = spring<Float>(
+        dampingRatio = 0.78f,
+        stiffness = 320f
+    )
+}
+
+fun Modifier.bouncyPress(
+    enabled: Boolean = true,
+    onClick: () -> Unit
+): Modifier = composed {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val haptic = LocalHapticFeedback.current
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.965f else 1f,
+        animationSpec = Op12Motion.SnappySpring,
+        label = "bouncyPress"
+    )
+    this
+        .scale(scale)
+        .clickable(
+            interactionSource = interactionSource,
+            indication = null,
+            enabled = enabled,
+            role = Role.Button
+        ) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onClick()
+        }
+}
+
+enum class VectorIconType {
+    ONLINE, OFFLINE, WEAK_NET, BANNED, EXPIRED, SUCCESS, WARNING, EMPTY_RADAR
+}
+
+object Op12VectorArt {
+    /**
+     * 自绘统一品牌 Logo（24dp 网格，双色能量核心 + 流体环）
+     */
+    @Composable
+    fun BrandLogoMark(
+        palette: Op12ThemePalette,
+        modifier: Modifier = Modifier.size(44.dp)
+    ) {
+        Canvas(modifier = modifier.semantics { contentDescription = "OP12 Governor Pro Logo" }) {
+            val w = size.width
+            val h = size.height
+            val stroke = w * 0.085f
+            drawCircle(
+                brush = Brush.linearGradient(listOf(palette.accentCyan, palette.accentViolet)),
+                radius = w * 0.44f,
+                style = Stroke(width = stroke, cap = StrokeCap.Round)
+            )
+            val bolt = Path().apply {
+                moveTo(w * 0.56f, h * 0.18f)
+                lineTo(w * 0.34f, h * 0.53f)
+                lineTo(w * 0.51f, h * 0.53f)
+                lineTo(w * 0.44f, h * 0.82f)
+                lineTo(w * 0.68f, h * 0.45f)
+                lineTo(w * 0.51f, h * 0.45f)
+                close()
+            }
+            drawPath(bolt, brush = Brush.verticalGradient(listOf(palette.accentCyan, palette.accentMint)))
+        }
+    }
+
+    /**
+     * 自绘统一状态矢量图标（24dp 网格、2dp 等比线宽、圆角端点、双色语义）
+     */
+    @Composable
+    fun StatusVectorIcon(
+        type: VectorIconType,
+        palette: Op12ThemePalette,
+        modifier: Modifier = Modifier.size(24.dp)
+    ) {
+        val tint = when (type) {
+            VectorIconType.ONLINE, VectorIconType.SUCCESS -> palette.accentMint
+            VectorIconType.WEAK_NET, VectorIconType.WARNING -> palette.accentAmber
+            VectorIconType.OFFLINE, VectorIconType.BANNED, VectorIconType.EXPIRED -> palette.accentRose
+            VectorIconType.EMPTY_RADAR -> palette.accentCyan
+        }
+        Canvas(modifier = modifier.semantics { contentDescription = type.name }) {
+            val w = size.width
+            val h = size.height
+            val sw = w * 0.09f
+            drawCircle(color = tint.copy(alpha = 0.16f), radius = w * 0.46f)
+            when (type) {
+                VectorIconType.ONLINE, VectorIconType.SUCCESS -> {
+                    val p = Path().apply {
+                        moveTo(w * 0.28f, h * 0.52f)
+                        lineTo(w * 0.44f, h * 0.68f)
+                        lineTo(w * 0.74f, h * 0.34f)
+                    }
+                    drawPath(p, color = tint, style = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                }
+                VectorIconType.WARNING, VectorIconType.WEAK_NET -> {
+                    drawLine(tint, Offset(w * 0.5f, h * 0.28f), Offset(w * 0.5f, h * 0.56f), sw, StrokeCap.Round)
+                    drawCircle(tint, radius = sw * 0.65f, center = Offset(w * 0.5f, h * 0.72f))
+                }
+                VectorIconType.OFFLINE, VectorIconType.BANNED, VectorIconType.EXPIRED -> {
+                    drawLine(tint, Offset(w * 0.33f, h * 0.33f), Offset(w * 0.67f, h * 0.67f), sw, StrokeCap.Round)
+                    drawLine(tint, Offset(w * 0.67f, h * 0.33f), Offset(w * 0.33f, h * 0.67f), sw, StrokeCap.Round)
+                }
+                VectorIconType.EMPTY_RADAR -> {
+                    drawCircle(tint, radius = w * 0.28f, style = Stroke(sw * 0.85f))
+                    drawCircle(tint, radius = w * 0.10f)
+                }
+            }
+        }
+    }
+
+    /**
+     * 自绘空状态 / 离线雷达矢量插画
+     */
+    @Composable
+    fun EmptyStateIllustration(
+        palette: Op12ThemePalette,
+        modifier: Modifier = Modifier.size(84.dp)
+    ) {
+        Canvas(modifier = modifier.semantics { contentDescription = "Empty State Illustration" }) {
+            val w = size.width
+            val h = size.height
+            drawCircle(
+                brush = Brush.radialGradient(listOf(palette.accentCyan.copy(alpha = 0.22f), Color.Transparent)),
+                radius = w * 0.48f
+            )
+            drawCircle(
+                color = palette.accentCyan.copy(alpha = 0.35f),
+                radius = w * 0.36f,
+                style = Stroke(width = 2.dp.toPx())
+            )
+            drawCircle(
+                color = palette.accentViolet.copy(alpha = 0.45f),
+                radius = w * 0.22f,
+                style = Stroke(width = 1.5.dp.toPx())
+            )
+            drawRoundRect(
+                color = palette.accentCyan,
+                topLeft = Offset(w * 0.46f, h * 0.16f),
+                size = Size(w * 0.08f, h * 0.34f),
+                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+            )
+            drawCircle(color = palette.accentMint, radius = w * 0.07f)
+        }
+    }
+}
+
+@Composable
+fun LiquidGlassCard(
+    palette: Op12ThemePalette,
+    modifier: Modifier = Modifier,
+    glowAccent: Color? = null,
+    cornerRadius: Dp = Op12Tokens.RadiusLg,
+    contentPadding: Dp = 16.dp,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    val borderBrush = Brush.verticalGradient(
+        listOf(
+            glowAccent?.copy(alpha = 0.65f) ?: palette.glassBorderTop,
+            glowAccent?.copy(alpha = 0.15f) ?: palette.glassBorderBottom
+        )
+    )
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(palette.glassSurface)
+            .border(width = 0.85.dp, brush = borderBrush, shape = shape)
+            .padding(contentPadding),
+        content = content
+    )
+}
+
+enum class CommercialButtonState {
+    DEFAULT, LOADING, DISABLED, DANGER
+}
+
+@Composable
+fun CommercialActionButton(
+    text: String,
+    palette: Op12ThemePalette,
+    modifier: Modifier = Modifier,
+    state: CommercialButtonState = CommercialButtonState.DEFAULT,
+    onClick: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    val enabled = state == CommercialButtonState.DEFAULT || state == CommercialButtonState.DANGER
+    val bgColor = when (state) {
+        CommercialButtonState.DANGER -> palette.accentRose
+        CommercialButtonState.DISABLED -> palette.textMuted.copy(alpha = 0.25f)
+        else -> palette.accentCyan
+    }
+    val fgColor = if (state == CommercialButtonState.DISABLED) palette.textMuted else Color.Black
+    Button(
+        onClick = {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            onClick()
+        },
+        enabled = enabled,
+        shape = RoundedCornerShape(Op12Tokens.RadiusMd),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = bgColor,
+            contentColor = fgColor,
+            disabledContainerColor = palette.textMuted.copy(alpha = 0.20f),
+            disabledContentColor = palette.textMuted
+        ),
+        modifier = modifier
+            .heightIn(min = Op12Tokens.MinTouchTarget)
+            .semantics { contentDescription = text }
+    ) {
+        if (state == CommercialButtonState.LOADING) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = palette.accentCyan
+            )
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(
+            text = text,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+fun StatusPillBadge(
+    label: String,
+    accent: Color,
+    palette: Op12ThemePalette,
+    pulse: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val inf = rememberInfiniteTransition(label = "pillPulse")
+    val dotScale by inf.animateFloat(
+        initialValue = 0.85f,
+        targetValue = 1.25f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "dotScale"
+    )
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(Op12Tokens.RadiusPill))
+            .background(accent.copy(alpha = if (palette.isDark) 0.18f else 0.12f))
+            .border(0.75.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(Op12Tokens.RadiusPill))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .scale(if (pulse) dotScale else 1f)
+                .clip(CircleShape)
+                .background(accent)
+        )
+        Text(
+            text = label,
+            style = Op12Tokens.TabularMetricStyle.copy(fontSize = 11.sp, color = accent),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+fun SkeletonShimmerBox(
+    palette: Op12ThemePalette,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = Op12Tokens.RadiusMd
+) {
+    val inf = rememberInfiniteTransition(label = "shimmer")
+    val phase by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Restart),
+        label = "shimmerPhase"
+    )
+    val brush = Brush.linearGradient(
+        colors = listOf(palette.shimmerBase, palette.shimmerHighlight, palette.shimmerBase),
+        start = Offset(phase * 400f - 200f, 0f),
+        end = Offset(phase * 400f + 200f, 200f)
+    )
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(brush)
+    )
+}
+
+@Composable
+fun EmptyOrErrorStateCard(
+    title: String,
+    subtitle: String,
+    iconType: VectorIconType,
+    palette: Op12ThemePalette,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    LiquidGlassCard(palette = palette, modifier = modifier) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (iconType == VectorIconType.EMPTY_RADAR) {
+                Op12VectorArt.EmptyStateIllustration(palette = palette)
+            } else {
+                Op12VectorArt.StatusVectorIcon(type = iconType, palette = palette, modifier = Modifier.size(44.dp))
+            }
+            Text(title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = palette.textPrimary)
+            Text(subtitle, fontSize = 12.5.sp, color = palette.textSecondary)
+            if (actionLabel != null && onAction != null) {
+                Spacer(Modifier.height(4.dp))
+                CommercialActionButton(text = actionLabel, palette = palette, onClick = onAction)
+            }
+        }
+    }
+}
+
+@Composable
+fun StaggeredEntrance(
+    index: Int,
+    content: @Composable () -> Unit
+) {
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    AnimatedVisibility(
+        visible = shown,
+        enter = fadeIn(tween(240, delayMillis = (index.coerceAtMost(8)) * 35)) +
+            slideInVertically(tween(260, delayMillis = (index.coerceAtMost(8)) * 35)) { it / 6 }
+    ) {
+        content()
+    }
+}
+
+@Composable
+fun AdaptiveTwoPaneLayout(
+    modifier: Modifier = Modifier,
+    pane1: @Composable () -> Unit,
+    pane2: @Composable () -> Unit
+) {
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val isExpanded = maxWidth >= 680.dp
+        if (isExpanded) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(modifier = Modifier.weight(1f)) { pane1() }
+                Box(modifier = Modifier.weight(1f)) { pane2() }
+            }
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                pane1()
+                pane2()
+            }
+        }
+    }
+}
+
+object LocaleUnitFormatter {
+    fun formatTimestamp(epochSec: Long, isEnglish: Boolean = false): String {
+        if (epochSec <= 0L) return if (isEnglish) "Permanent" else "永久"
+        val pattern = if (isEnglish) "yyyy-MM-dd HH:mm" else "MM月dd日 HH:mm"
+        val sdf = SimpleDateFormat(pattern, Locale.getDefault())
+        sdf.timeZone = TimeZone.getDefault()
+        return sdf.format(Date(epochSec * 1000L))
+    }
+
+    fun formatTemp(celsius: Float, useFahrenheit: Boolean = false): String {
+        return if (useFahrenheit) {
+            String.format(Locale.US, "%.1f°F", celsius * 9f / 5f + 32f)
+        } else {
+            String.format(Locale.US, "%.1f°C", celsius)
+        }
+    }
+
+    fun formatFreq(khz: Long): String {
+        return if (khz >= 1_000_000L) {
+            String.format(Locale.US, "%.2f GHz", khz / 1_000_000f)
+        } else {
+            "${khz / 1000L} MHz"
         }
     }
 }
