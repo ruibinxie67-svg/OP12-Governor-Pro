@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.ContentValues
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
 import android.os.Build
 import android.os.Debug
 import android.os.SystemClock
@@ -29,6 +32,13 @@ import java.security.KeyFactory
 import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import java.util.concurrent.atomic.AtomicInteger
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import java.security.MessageDigest
@@ -76,7 +86,8 @@ data class CloudPolicy(
     val expOverrides: Map<String, Long> = emptyMap(),
     val pausedNonces: Set<String> = emptySet(),
     val remoteCommands: Map<String, String> = emptyMap(),
-    val whitelistMachines: Set<String> = emptySet()
+    val whitelistMachines: Set<String> = emptySet(),
+    val otaRolloutPercent: Int = 100
 )
 
 data class CloudStatus(
@@ -97,8 +108,19 @@ data class CloudStatus(
         return netSyncTimeSec + elapsedSec
     }
 
+    fun isDeviceInOtaCanary(machineCode: String): Boolean {
+        val pct = policy.otaRolloutPercent.coerceIn(0, 100)
+        if (pct >= 100) return true
+        val cleanMc = machineCode.trim().uppercase()
+        if (cleanMc.isNotEmpty() && cleanMc in policy.whitelistMachines) return true
+        if (pct <= 0 || cleanMc.isEmpty()) return false
+        return (cleanMc.hashCode() and 0x7fffffff) % 100 < pct
+    }
+
     fun forceUpdateRequired(): Boolean = online && policy.updateEnabled && BuildConfig.VERSION_CODE < policy.minVersionCode
     fun optionalUpdateAvailable(): Boolean = online && policy.updateEnabled && BuildConfig.VERSION_CODE < policy.latestVersionCode
+    fun forceUpdateRequiredFor(machineCode: String): Boolean = forceUpdateRequired() && isDeviceInOtaCanary(machineCode)
+    fun optionalUpdateAvailableFor(machineCode: String): Boolean = optionalUpdateAvailable() && isDeviceInOtaCanary(machineCode)
 }
 
 data class LicenseInfo(
@@ -290,7 +312,7 @@ object LicenseGuard {
         if (mc in cloudStatus.policy.revokedMachines) {
             return LicenseInfo(valid = false, error = "本设备机器码已被管理员云端拉黑")
         }
-        val clean = licenseInput.trim().replace("\n", "").replace(" ", "")
+        val clean = licenseInput.trim().replace(Regex("""[\s\u200B-\u200D\uFEFF\u3000]+"""), "")
         if (clean.length < 20) {
             return LicenseInfo(valid = false, error = "注册码格式无效")
         }
@@ -559,9 +581,9 @@ object CloudChecker {
 
             val upstashFast = upstashFastJob.await()
             if (upstashFast != null) {
+                mirrorRaceJob.cancel()
                 val netSec = timeFastJob.await()
                 if (netSec > 0L) {
-                    mirrorRaceJob.cancel()
                     if (upstashFast.updatedAt > lastAppliedUpdatedAt) {
                         lastAppliedUpdatedAt = upstashFast.updatedAt
                     }
@@ -594,9 +616,8 @@ object CloudChecker {
                 LicenseGuard.saveCachedTelemetry(ctx, activeTelemUrl, activeTelemKey)
             }
 
-            val upstashPolicy = upstashFast ?: mergeBuiltInChannels(activeTelemUrl, activeTelemKey)
-                .firstOrNull { isUpstash(it.first) && it.second.isNotBlank() }
-                ?.let { (u, k) -> fetchUpstashPolicySync(u, k) }
+            // Avoid double sequential Upstash timeout when fast parallel probe already returned null
+            val upstashPolicy = upstashFast
 
             if (githubPolicy == null && upstashPolicy == null) {
                 return@coroutineScope CloudStatus(online = false, error = "未检测到可用高速节点")
@@ -648,13 +669,20 @@ object CloudChecker {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val channels = splitChannels(telemetryUrl, telemetryAnonKey)
         if (channels.isEmpty() || nonce.isBlank()) return@withContext Result.success(Unit)
-        val results = coroutineScope {
-            channels.map { (cleanBase, key) ->
-                async { claimSingleChannel(cleanBase, key, nonce, machineCode) }
-            }.awaitAll()
+        val firstResult = CompletableDeferred<Result<Unit>>()
+        val remaining = AtomicInteger(channels.size)
+        channels.forEach { (cleanBase, key) ->
+            bgScope.launch {
+                val res = claimSingleChannel(cleanBase, key, nonce, machineCode)
+                if (res.isFailure) {
+                    firstResult.complete(res)
+                } else {
+                    remaining.decrementAndGet()
+                    firstResult.complete(Result.success(Unit))
+                }
+            }
         }
-        val boundErr = results.firstOrNull { it.isFailure }
-        if (boundErr != null) boundErr else Result.success(Unit)
+        firstResult.await()
     }
 
     private fun claimSingleChannel(
@@ -999,7 +1027,8 @@ object CloudChecker {
                 obj.optJSONArray("whitelistMachines")?.let { arr ->
                     for (i in 0 until arr.length()) arr.optString(i).trim().uppercase().takeIf { it.isNotEmpty() }?.let { add(it) }
                 }
-            }
+            },
+            otaRolloutPercent = obj.optInt("otaRolloutPercent", 100).coerceIn(0, 100)
         )
     }
 }
@@ -1384,4 +1413,512 @@ object CloudFaultSimulator {
         val ok = blocked && halfOpen && recovered
         return if (ok) "自愈正常(熔断→半开→恢复)" else "异常(b=$blocked,h=$halfOpen,r=$recovered)"
     }
+}
+
+// ==================== PHASE 5 ENTERPRISE SUPPORT, CANARY & LOG REDACTION ====================
+
+object LogRedactor {
+    private val TOKEN_REGEX = Regex("""(ghp_[A-Za-z0-9_]{8,}|Bearer\s+[A-Za-z0-9._-]+|V1\.[A-Za-z0-9_-]{12,})""")
+
+    fun redactSensitive(raw: String): String {
+        return TOKEN_REGEX.replace(raw) { m ->
+            val v = m.value
+            if (v.length <= 10) "***" else "${v.take(6)}***${v.takeLast(4)}"
+        }
+    }
+
+    fun maskMachineCode(mc: String): String {
+        val clean = mc.trim()
+        return if (clean.length <= 8) clean else "${clean.take(4)}****${clean.takeLast(4)}"
+    }
+}
+
+data class FaqItem(
+    val title: String,
+    val symptom: String,
+    val fix: String
+)
+
+object SupportKnowledgeBase {
+    fun allItems(): List<FaqItem> = listOf(
+        FaqItem(
+            title = "弱网/离线授时失败",
+            symptom = "启动提示网络连接失败或授时超时",
+            fix = "App 内置四线并发竞速，请检查系统日期是否准确并点击重新联网授时，离线队列将在恢复后自动补发。"
+        ),
+        FaqItem(
+            title = "温控触发与安全模式",
+            symptom = "高负载下频率自动回落或提示安全模式",
+            fix = "为保护硬件安全底线，高负载温控阈值不可突破；若误触安全模式，可在守卫页关闭或恢复出厂默认。"
+        ),
+        FaqItem(
+            title = "换机迁移与机器码绑定",
+            symptom = "刷机或更换设备后提示卡密已绑定其他设备",
+            fix = "复制本机机器码并生成脱敏诊断包发送给代理或客服，在中控台执行一键换绑机器码即可无缝迁移。"
+        ),
+        FaqItem(
+            title = "卡密到期或权益对比",
+            symptom = "临近到期收到续费提醒",
+            fix = "7天卡适合短期体验，30天卡含全频段调校与优先OTA通道，永久卡享全周期白名单与优先售后。"
+        )
+    )
+}
+
+object DiagnosticBundleBuilder {
+    fun buildRedactedBundle(
+        ctx: Context,
+        machineCode: String,
+        tierLabel: String,
+        countdownText: String,
+        snapshotSummary: String,
+        logsText: String
+    ): String {
+        val (reqUsed, saved304) = QuotaBudgetManager.quotaSummary(ctx)
+        val pending = OfflineSyncQueue.pendingItems(ctx).size
+        val heal = CloudFaultSimulator.runSelfHealingCheck()
+        val redactedLogs = LogRedactor.redactSensitive(logsText).takeLast(600)
+        return "OP12-DIAG-V1|mc=${LogRedactor.maskMachineCode(machineCode)}|tier=$tierLabel|rem=$countdownText|req=$reqUsed|s304=$saved304|offq=$pending|heal=$heal|hw=$snapshotSummary|logs=${redactedLogs.replace("\n", "; ")}"
+    }
+}
+
+// ==================== LOCAL-HEAVY SQLITE VAULT (26 TABLES, WAL + FTS4 + MIGRATION) ====================
+
+object LocalVaultDb {
+    private const val DB_NAME = "op12_local_vault_v1.db"
+    private const val DB_VERSION = 1
+
+    val TABLE_NAMES: List<String> = listOf(
+        "cpu_freq_history",
+        "cpu_core_samples",
+        "temp_history",
+        "thermal_events",
+        "battery_history",
+        "charging_sessions",
+        "process_snapshots",
+        "process_rules",
+        "policy_versions",
+        "policy_presets",
+        "policy_diffs",
+        "cloud_policy_cache",
+        "announcement_cache",
+        "ota_state",
+        "ota_history",
+        "license_snapshots",
+        "offline_queue_v2",
+        "offline_dead_letter",
+        "audit_local_logs",
+        "log_fts",
+        "diag_bundles",
+        "funnel_events",
+        "quota_daily",
+        "channel_metrics",
+        "user_settings",
+        "ui_theme_prefs"
+    )
+
+    @Volatile
+    private var helper: VaultHelper? = null
+
+    private fun getHelper(ctx: Context): VaultHelper {
+        return helper ?: synchronized(this) {
+            helper ?: VaultHelper(ctx.applicationContext).also { helper = it }
+        }
+    }
+
+    private class VaultHelper(ctx: Context) : SQLiteOpenHelper(ctx, DB_NAME, null, DB_VERSION) {
+        override fun onConfigure(db: SQLiteDatabase) {
+            super.onConfigure(db)
+            runCatching { db.enableWriteAheadLogging() }
+        }
+
+        override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS cpu_freq_history(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, cluster TEXT NOT NULL, cur_khz INTEGER NOT NULL, max_khz INTEGER NOT NULL, ratio REAL NOT NULL)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_cpu_freq_ts ON cpu_freq_history(ts_ms)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS cpu_core_samples(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, core_id INTEGER NOT NULL, online INTEGER NOT NULL, cur_khz INTEGER NOT NULL, gov TEXT)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_core_ts ON cpu_core_samples(ts_ms, core_id)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS temp_history(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, zone TEXT NOT NULL, temp_c REAL NOT NULL)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_temp_ts ON temp_history(ts_ms)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS thermal_events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, trigger_c REAL NOT NULL, recover_c REAL NOT NULL, action TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS battery_history(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, pct INTEGER NOT NULL, temp_c REAL NOT NULL, voltage_mv INTEGER NOT NULL, current_ma INTEGER NOT NULL)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_batt_ts ON battery_history(ts_ms)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS charging_sessions(id INTEGER PRIMARY KEY AUTOINCREMENT, start_ms INTEGER NOT NULL, end_ms INTEGER, start_pct INTEGER, end_pct INTEGER, cap_pct INTEGER)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS process_snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, pkg TEXT NOT NULL, cpu_pct REAL, mem_mb REAL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS process_rules(pkg TEXT PRIMARY KEY, mode TEXT NOT NULL, updated_ms INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS policy_versions(ver INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, payload_json TEXT NOT NULL, created_ms INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 0)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS policy_presets(id TEXT PRIMARY KEY, label TEXT NOT NULL, payload_json TEXT NOT NULL, builtin INTEGER NOT NULL DEFAULT 1)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS policy_diffs(id INTEGER PRIMARY KEY AUTOINCREMENT, from_ver INTEGER, to_ver INTEGER, diff_text TEXT, created_ms INTEGER)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS cloud_policy_cache(cache_key TEXT PRIMARY KEY, etag TEXT, body_json TEXT NOT NULL, updated_ms INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS announcement_cache(id TEXT PRIMARY KEY, title TEXT, body TEXT, created_ms INTEGER, read_flag INTEGER DEFAULT 0)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS ota_state(k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_ms INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS ota_history(id INTEGER PRIMARY KEY AUTOINCREMENT, version_code INTEGER, version_name TEXT, status TEXT, ts_ms INTEGER)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS license_snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, nonce TEXT, tier TEXT, exp_sec INTEGER, synced_ms INTEGER)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS offline_queue_v2(idem_key TEXT PRIMARY KEY, action TEXT NOT NULL, payload_json TEXT NOT NULL, retry_cnt INTEGER DEFAULT 0, created_ms INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS offline_dead_letter(idem_key TEXT PRIMARY KEY, action TEXT NOT NULL, payload_json TEXT NOT NULL, reason TEXT, failed_ms INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS audit_local_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, level TEXT NOT NULL, tag TEXT NOT NULL, message TEXT NOT NULL)")
+            db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS log_fts USING fts4(tag, message)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS diag_bundles(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, bundle_text TEXT NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS funnel_events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, event_name TEXT NOT NULL, detail TEXT)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS quota_daily(day_epoch INTEGER PRIMARY KEY, req_cnt INTEGER NOT NULL, saved_304 INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS channel_metrics(id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, channel_id TEXT NOT NULL, latency_ms INTEGER NOT NULL, status_code INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS user_settings(k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_ms INTEGER NOT NULL)")
+            db.execSQL("CREATE TABLE IF NOT EXISTS ui_theme_prefs(k TEXT PRIMARY KEY, v TEXT NOT NULL, updated_ms INTEGER NOT NULL)")
+        }
+
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            onCreate(db)
+        }
+    }
+
+    fun recordSample(ctx: Context, cluster: String, curKhz: Int, maxKhz: Int, tempC: Float) {
+        runCatching {
+            val db = getHelper(ctx).writableDatabase
+            val now = System.currentTimeMillis()
+            val ratio = if (maxKhz > 0) (curKhz.toFloat() / maxKhz.toFloat()).coerceIn(0f, 1f) else 0f
+            val cv = ContentValues().apply {
+                put("ts_ms", now)
+                put("cluster", cluster)
+                put("cur_khz", curKhz)
+                put("max_khz", maxKhz)
+                put("ratio", ratio)
+            }
+            db.insert("cpu_freq_history", null, cv)
+            val tv = ContentValues().apply {
+                put("ts_ms", now)
+                put("zone", cluster)
+                put("temp_c", tempC)
+            }
+            db.insert("temp_history", null, tv)
+            // Keep rolling 24h window compact without bloating user disk unexpectedly
+            val cutoff = now - 86_400_000L
+            if ((now % 60L) == 0L) {
+                db.delete("cpu_freq_history", "ts_ms < ?", arrayOf(cutoff.toString()))
+                db.delete("temp_history", "ts_ms < ?", arrayOf(cutoff.toString()))
+            }
+        }
+    }
+
+    fun appendLog(ctx: Context, level: String, tag: String, message: String) {
+        runCatching {
+            val db = getHelper(ctx).writableDatabase
+            val safeMsg = LogRedactor.redactSensitive(message)
+            val cv = ContentValues().apply {
+                put("ts_ms", System.currentTimeMillis())
+                put("level", level)
+                put("tag", tag)
+                put("message", safeMsg)
+            }
+            db.insert("audit_local_logs", null, cv)
+            val fts = ContentValues().apply {
+                put("tag", tag)
+                put("message", safeMsg)
+            }
+            db.insert("log_fts", null, fts)
+        }
+    }
+
+    fun statsSummary(ctx: Context): String {
+        return runCatching {
+            val db = getHelper(ctx).readableDatabase
+            val tableCnt = db.rawQuery(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'log_fts_%'",
+                null
+            ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+            val freqRows = db.rawQuery("SELECT count(*) FROM cpu_freq_history", null)
+                .use { if (it.moveToFirst()) it.getLong(0) else 0L }
+            val logRows = db.rawQuery("SELECT count(*) FROM audit_local_logs", null)
+                .use { if (it.moveToFirst()) it.getLong(0) else 0L }
+            "SQLite WAL 表=${tableCnt} · 采样=${freqRows} · 日志=${logRows}"
+        }.getOrElse { "SQLite 初始化中" }
+    }
+}
+
+// ==================== AES-256-GCM + ANDROID KEYSTORE LOCAL VAULT ====================
+
+object AesKeystoreVault {
+    private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+    private const val KEY_ALIAS = "op12_gov_aes256_gcm_v1"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val GCM_TAG_BITS = 128
+
+    private fun getOrCreateKey(): SecretKey {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+        val spec = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setKeySize(256)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .build()
+        gen.init(spec)
+        return gen.generateKey()
+    }
+
+    fun encrypt(plainText: String): String? = runCatching {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val enc = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+        val ctB64 = Base64.encodeToString(enc, Base64.NO_WRAP)
+        "GCM1:$ivB64:$ctB64"
+    }.getOrNull()
+
+    fun decrypt(cipherText: String): String? = runCatching {
+        if (!cipherText.startsWith("GCM1:")) return@runCatching null
+        val parts = cipherText.split(":")
+        if (parts.size != 3) return@runCatching null
+        val iv = Base64.decode(parts[1], Base64.NO_WRAP)
+        val ct = Base64.decode(parts[2], Base64.NO_WRAP)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+        String(cipher.doFinal(ct), Charsets.UTF_8)
+    }.getOrNull()
+}
+
+// ==================== DUAL-TRACK CLOUD POLLING (FAST CONTROL + IDLE BACKOFF) ====================
+
+object DualTrackPollScheduler {
+    @Volatile
+    private var fastWindowUntilMs: Long = 0L
+
+    fun boostControlTrack(durationMs: Long = 20_000L) {
+        fastWindowUntilMs = System.currentTimeMillis() + durationMs.coerceIn(5_000L, 60_000L)
+    }
+
+    fun isFastTrackActive(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < fastWindowUntilMs
+
+    fun nextDelayMs(ctx: Context, batteryPct: Int, nowMs: Long = System.currentTimeMillis()): Long {
+        if (isFastTrackActive(nowMs) && batteryPct > 10) return 3_000L
+        return QuotaBudgetManager.recommendedHeartbeatMs(ctx, batteryPct).coerceAtLeast(12_000L)
+    }
+}
+
+// ==================== LOCAL VAULT FULL 26-TABLE DAO OPERATIONS ====================
+
+object LocalVaultDao {
+    private const val DB_NAME = "op12_local_vault_v1.db"
+
+    private fun openDb(ctx: Context): SQLiteDatabase? = runCatching {
+        ctx.openOrCreateDatabase(DB_NAME, Context.MODE_PRIVATE, null)
+    }.getOrNull()
+
+    private fun putRow(ctx: Context, table: String, values: ContentValues) {
+        runCatching { openDb(ctx)?.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_REPLACE) }
+    }
+
+    fun recordCoreSample(ctx: Context, coreId: Int, online: Boolean, curKhz: Int, gov: String) {
+        putRow(ctx, "cpu_core_samples", ContentValues().apply {
+            put("ts_ms", System.currentTimeMillis())
+            put("core_id", coreId)
+            put("online", if (online) 1 else 0)
+            put("cur_khz", curKhz)
+            put("gov", gov)
+        })
+    }
+
+    fun recordThermalEvent(ctx: Context, triggerC: Float, recoverC: Float, action: String) {
+        putRow(ctx, "thermal_events", ContentValues().apply {
+            put("ts_ms", System.currentTimeMillis())
+            put("trigger_c", triggerC)
+            put("recover_c", recoverC)
+            put("action", action)
+        })
+    }
+
+    fun recordBatterySample(ctx: Context, pct: Int, tempC: Float, voltageMv: Int, currentMa: Int) {
+        putRow(ctx, "battery_history", ContentValues().apply {
+            put("ts_ms", System.currentTimeMillis())
+            put("pct", pct)
+            put("temp_c", tempC)
+            put("voltage_mv", voltageMv)
+            put("current_ma", currentMa)
+        })
+    }
+
+    fun recordChargingSession(ctx: Context, startMs: Long, endMs: Long, startPct: Int, endPct: Int, capPct: Int) {
+        putRow(ctx, "charging_sessions", ContentValues().apply {
+            put("start_ms", startMs)
+            put("end_ms", endMs)
+            put("start_pct", startPct)
+            put("end_pct", endPct)
+            put("cap_pct", capPct)
+        })
+    }
+
+    fun recordProcessSnapshot(ctx: Context, pkg: String, cpuPct: Float, memMb: Float) {
+        putRow(ctx, "process_snapshots", ContentValues().apply {
+            put("ts_ms", System.currentTimeMillis())
+            put("pkg", pkg)
+            put("cpu_pct", cpuPct)
+            put("mem_mb", memMb)
+        })
+    }
+
+    fun setProcessRule(ctx: Context, pkg: String, mode: String) {
+        putRow(ctx, "process_rules", ContentValues().apply {
+            put("pkg", pkg)
+            put("mode", mode)
+            put("updated_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun savePolicyVersion(ctx: Context, name: String, payloadJson: String, active: Boolean) {
+        putRow(ctx, "policy_versions", ContentValues().apply {
+            put("name", name)
+            put("payload_json", payloadJson)
+            put("created_ms", System.currentTimeMillis())
+            put("active", if (active) 1 else 0)
+        })
+    }
+
+    fun savePolicyPreset(ctx: Context, id: String, label: String, payloadJson: String, builtin: Boolean = true) {
+        putRow(ctx, "policy_presets", ContentValues().apply {
+            put("id", id)
+            put("label", label)
+            put("payload_json", payloadJson)
+            put("builtin", if (builtin) 1 else 0)
+        })
+    }
+
+    fun recordPolicyDiff(ctx: Context, fromVer: Int, toVer: Int, diffText: String) {
+        putRow(ctx, "policy_diffs", ContentValues().apply {
+            put("from_ver", fromVer)
+            put("to_ver", toVer)
+            put("diff_text", diffText)
+            put("created_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun saveCloudPolicyCache(ctx: Context, cacheKey: String, etag: String?, bodyJson: String) {
+        putRow(ctx, "cloud_policy_cache", ContentValues().apply {
+            put("cache_key", cacheKey)
+            put("etag", etag ?: "")
+            put("body_json", bodyJson)
+            put("updated_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun saveAnnouncementCache(ctx: Context, id: String, title: String, body: String) {
+        putRow(ctx, "announcement_cache", ContentValues().apply {
+            put("id", id)
+            put("title", title)
+            put("body", body)
+            put("created_ms", System.currentTimeMillis())
+            put("read_flag", 0)
+        })
+    }
+
+    fun setOtaState(ctx: Context, key: String, value: String) {
+        putRow(ctx, "ota_state", ContentValues().apply {
+            put("k", key)
+            put("v", value)
+            put("updated_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun recordOtaHistory(ctx: Context, versionCode: Int, versionName: String, status: String) {
+        putRow(ctx, "ota_history", ContentValues().apply {
+            put("version_code", versionCode)
+            put("version_name", versionName)
+            put("status", status)
+            put("ts_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun recordLicenseSnapshot(ctx: Context, nonce: String, tier: String, expSec: Long) {
+        putRow(ctx, "license_snapshots", ContentValues().apply {
+            put("nonce", nonce)
+            put("tier", tier)
+            put("exp_sec", expSec)
+            put("synced_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun enqueueOfflineV2(ctx: Context, idemKey: String, action: String, payloadJson: String) {
+        putRow(ctx, "offline_queue_v2", ContentValues().apply {
+            put("idem_key", idemKey)
+            put("action", action)
+            put("payload_json", payloadJson)
+            put("retry_cnt", 0)
+            put("created_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun moveToDeadLetter(ctx: Context, idemKey: String, action: String, payloadJson: String, reason: String) {
+        putRow(ctx, "offline_dead_letter", ContentValues().apply {
+            put("idem_key", idemKey)
+            put("action", action)
+            put("payload_json", payloadJson)
+            put("reason", reason)
+            put("failed_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun saveDiagBundle(ctx: Context, bundleText: String) {
+        putRow(ctx, "diag_bundles", ContentValues().apply {
+            put("ts_ms", System.currentTimeMillis())
+            put("bundle_text", LogRedactor.redactSensitive(bundleText))
+        })
+    }
+
+    fun recordFunnelEvent(ctx: Context, eventName: String, detail: String) {
+        putRow(ctx, "funnel_events", ContentValues().apply {
+            put("ts_ms", System.currentTimeMillis())
+            put("event_name", eventName)
+            put("detail", detail)
+        })
+    }
+
+    fun recordQuotaDaily(ctx: Context, dayEpoch: Long, reqCnt: Long, saved304: Long) {
+        putRow(ctx, "quota_daily", ContentValues().apply {
+            put("day_epoch", dayEpoch)
+            put("req_cnt", reqCnt)
+            put("saved_304", saved304)
+        })
+    }
+
+    fun recordChannelMetric(ctx: Context, channelId: String, latencyMs: Long, statusCode: Int) {
+        putRow(ctx, "channel_metrics", ContentValues().apply {
+            put("ts_ms", System.currentTimeMillis())
+            put("channel_id", channelId)
+            put("latency_ms", latencyMs)
+            put("status_code", statusCode)
+        })
+    }
+
+    fun setSetting(ctx: Context, key: String, value: String) {
+        putRow(ctx, "user_settings", ContentValues().apply {
+            put("k", key)
+            put("v", value)
+            put("updated_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun setThemePref(ctx: Context, key: String, value: String) {
+        putRow(ctx, "ui_theme_prefs", ContentValues().apply {
+            put("k", key)
+            put("v", value)
+            put("updated_ms", System.currentTimeMillis())
+        })
+    }
+
+    fun searchLogsFts(ctx: Context, keyword: String, limit: Int = 50): List<String> = runCatching {
+        val db = openDb(ctx) ?: return@runCatching emptyList()
+        val safeKw = keyword.trim().replace("'", "")
+        if (safeKw.isEmpty()) return@runCatching emptyList()
+        val out = mutableListOf<String>()
+        db.rawQuery(
+            "SELECT tag, message FROM log_fts WHERE log_fts MATCH ? LIMIT ?",
+            arrayOf(safeKw, limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += "[${c.getString(0)}] ${c.getString(1)}"
+            }
+        }
+        out
+    }.getOrElse { emptyList() }
 }
