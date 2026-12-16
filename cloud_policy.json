@@ -5,7 +5,7 @@
   "updateUrl": "https:\/\/github.com\/ruibinxie67-svg\/OP12-Governor-Pro\/releases\/latest\/download\/OP12-Governor-Pro.apk",
   "changelog": "v4.0.0 旗舰安全版：公网时间防改时校验、云端拉黑吊销、强制覆盖更新、实时卡密倒计时与 Top 进程监控。",
   "announcement": "",
-  "maintenanceMode": true,
+  "maintenanceMode": false,
   "maintenanceMsg": "",
   "revokedMachines": [],
   "revokedNonces": [
@@ -18,7 +18,7 @@
     "A07142EE",
     "443668C8"
   ],
-  "updatedAt": 1797388127,
+  "updatedAt": 1797388136,
   "telemetryUrl": "https:\/\/alert-grubworm-255364.upstash.io|gitee:\/\/choujipaizhenghao\/op12|https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev",
   "telemetryAnonKey": "gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA|caa64551b99a623f6b315ddfe42cb177|gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA",
   "updateEnabled": false,
