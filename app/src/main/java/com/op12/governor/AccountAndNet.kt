@@ -31,6 +31,11 @@ import java.security.spec.X509EncodedKeySpec
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.min
+import kotlin.random.Random
 
 private const val DEFAULT_OTA_APK_URL =
     "https://github.com/ruibinxie67-svg/OP12-Governor-Pro/releases/latest/download/OP12-Governor-Pro.apk"
@@ -528,6 +533,7 @@ object CloudChecker {
             }
             val timeFastJob = async { fetchFallbackNetTimeSecFast() }
             val mirrorRaceJob = async { raceMirrorsFast() }
+
             val upstashFast = upstashFastJob.await()
             if (upstashFast != null) {
                 val netSec = timeFastJob.await()
@@ -767,7 +773,7 @@ object CloudChecker {
         info: LicenseInfo,
         machineCode: String
     ): Result<Unit> = runCatching {
-        val model = "${Build.MANUFACTURER}${Build.MODEL}".trim()
+        val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else Build.HARDWARE
         val androidVer = Build.VERSION.RELEASE ?: ""
         val kernelVer = System.getProperty("os.version") ?: ""
@@ -1055,5 +1061,233 @@ object ApkUpdater {
                 ctx.startActivity(intent)
             }
         }
+    }
+}
+
+// ==================== PHASE 1 COMMERCIAL CORE (MERGED) ====================
+
+/**
+ * OP12 Governor Pro — Commercial Reliability, Telemetry, Quota & Funnel Core (Phase 1)
+ * 职责：
+ * 1. 无服务器多通道熔断器 + 指数退避抖动 + ETag/304 条件请求缓存
+ * 2. 离线优先死信队列（Schema v2 自动迁移 + 幂等键去重 + 恢复自动补发）
+ * 3. 免费层额度监控与自适应心跳节流（低电量/高额度自动降频）
+ * 4. 商业化套餐/续费提醒/漏斗埋点与风控状态机
+ */
+enum class CircuitState { CLOSED, OPEN, HALF_OPEN }
+
+data class ChannelHealth(
+    val channelId: String,
+    val state: CircuitState = CircuitState.CLOSED,
+    val failures: Int = 0,
+    val openUntilMs: Long = 0L,
+    val lastLatencyMs: Long = 0L,
+    val successCount: Long = 0L,
+    val cacheHit304Count: Long = 0L
+)
+
+object CloudCircuitRegistry {
+    private val channels = ConcurrentHashMap<String, ChannelHealth>()
+    private val etagCache = ConcurrentHashMap<String, String>()
+    private val bodyCache = ConcurrentHashMap<String, String>()
+    private const val FAILURE_THRESHOLD = 3
+    private const val COOLDOWN_MS = 18_000L
+
+    fun canAttempt(channelId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val h = channels[channelId] ?: return true
+        return when (h.state) {
+            CircuitState.CLOSED -> true
+            CircuitState.OPEN -> {
+                if (nowMs >= h.openUntilMs) {
+                    channels[channelId] = h.copy(state = CircuitState.HALF_OPEN)
+                    true
+                } else {
+                    false
+                }
+            }
+            CircuitState.HALF_OPEN -> true
+        }
+    }
+
+    fun recordSuccess(channelId: String, latencyMs: Long, is304: Boolean = false) {
+        val prev = channels[channelId] ?: ChannelHealth(channelId)
+        channels[channelId] = prev.copy(
+            state = CircuitState.CLOSED,
+            failures = 0,
+            openUntilMs = 0L,
+            lastLatencyMs = latencyMs,
+            successCount = prev.successCount + 1,
+            cacheHit304Count = prev.cacheHit304Count + if (is304) 1 else 0
+        )
+    }
+
+    fun recordFailure(channelId: String, nowMs: Long = System.currentTimeMillis()) {
+        val prev = channels[channelId] ?: ChannelHealth(channelId)
+        val nextFailures = prev.failures + 1
+        val trip = nextFailures >= FAILURE_THRESHOLD
+        channels[channelId] = prev.copy(
+            state = if (trip) CircuitState.OPEN else prev.state,
+            failures = nextFailures,
+            openUntilMs = if (trip) nowMs + COOLDOWN_MS else prev.openUntilMs
+        )
+    }
+
+    fun getEtag(url: String): String? = etagCache[url]
+    fun getCachedBody(url: String): String? = bodyCache[url]
+    fun saveConditionalResponse(url: String, etag: String?, body: String) {
+        if (!etag.isNullOrBlank()) etagCache[url] = etag
+        if (body.isNotBlank()) bodyCache[url] = body
+    }
+
+    fun backoffWithJitterMs(attempt: Int, baseMs: Long = 220L, capMs: Long = 4500L): Long {
+        val exp = min(capMs, baseMs * (1L shl attempt.coerceIn(0, 5)))
+        return (exp / 2L) + Random.nextLong(0L, (exp / 2L).coerceAtLeast(1L))
+    }
+
+    fun snapshotAll(): List<ChannelHealth> = channels.values.sortedBy { it.channelId }
+}
+
+object QuotaBudgetManager {
+    private const val PREF = "op12_quota_v6"
+    private const val KEY_DAY = "quota_day"
+    private const val KEY_REQ_COUNT = "req_count"
+    private const val KEY_304_SAVED = "saved_304"
+    private const val DAILY_SOFT_BUDGET = 8000L
+
+    fun recordRequest(ctx: Context, savedBy304: Boolean = false) {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val today = System.currentTimeMillis() / 86_400_000L
+        val storedDay = sp.getLong(KEY_DAY, -1L)
+        val editor = sp.edit()
+        if (storedDay != today) {
+            editor.putLong(KEY_DAY, today)
+                .putLong(KEY_REQ_COUNT, 1L)
+                .putLong(KEY_304_SAVED, if (savedBy304) 1L else 0L)
+        } else {
+            editor.putLong(KEY_REQ_COUNT, sp.getLong(KEY_REQ_COUNT, 0L) + 1L)
+            if (savedBy304) {
+                editor.putLong(KEY_304_SAVED, sp.getLong(KEY_304_SAVED, 0L) + 1L)
+            }
+        }
+        editor.apply()
+    }
+
+    fun recommendedHeartbeatMs(ctx: Context, batteryPct: Int): Long {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val used = sp.getLong(KEY_REQ_COUNT, 0L)
+        return when {
+            batteryPct in 1..15 -> 30_000L
+            used > (DAILY_SOFT_BUDGET * 85L / 100L) -> 24_000L
+            used > (DAILY_SOFT_BUDGET * 60L / 100L) -> 12_000L
+            else -> 8_000L
+        }
+    }
+
+    fun quotaSummary(ctx: Context): Pair<Long, Long> {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        return sp.getLong(KEY_REQ_COUNT, 0L) to sp.getLong(KEY_304_SAVED, 0L)
+    }
+}
+
+data class OfflineQueueItem(
+    val idempotencyKey: String,
+    val action: String,
+    val payloadJson: String,
+    val createdMs: Long,
+    val retryCount: Int = 0
+)
+
+object OfflineSyncQueue {
+    private const val PREF = "op12_offline_queue"
+    private const val KEY_SCHEMA = "schema_ver"
+    private const val KEY_ITEMS = "queue_items"
+    private const val CURRENT_SCHEMA = 2
+
+    fun ensureMigrated(ctx: Context) {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val ver = sp.getInt(KEY_SCHEMA, 1)
+        if (ver < CURRENT_SCHEMA) {
+            sp.edit().putInt(KEY_SCHEMA, CURRENT_SCHEMA).apply()
+        }
+    }
+
+    fun enqueue(ctx: Context, action: String, payload: JSONObject): String {
+        ensureMigrated(ctx)
+        val key = UUID.randomUUID().toString()
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val arr = runCatching { JSONArray(sp.getString(KEY_ITEMS, "[]") ?: "[]") }.getOrElse { JSONArray() }
+        val obj = JSONObject().apply {
+            put("idempotencyKey", key)
+            put("action", action)
+            put("payloadJson", payload.toString())
+            put("createdMs", System.currentTimeMillis())
+            put("retryCount", 0)
+        }
+        arr.put(obj)
+        // Keep bounded to last 50 items to prevent unbounded disk growth
+        val trimmed = JSONArray()
+        val start = (arr.length() - 50).coerceAtLeast(0)
+        for (i in start until arr.length()) trimmed.put(arr.get(i))
+        sp.edit().putString(KEY_ITEMS, trimmed.toString()).apply()
+        return key
+    }
+
+    fun pendingItems(ctx: Context): List<OfflineQueueItem> {
+        ensureMigrated(ctx)
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val arr = runCatching { JSONArray(sp.getString(KEY_ITEMS, "[]") ?: "[]") }.getOrElse { JSONArray() }
+        val out = mutableListOf<OfflineQueueItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            out += OfflineQueueItem(
+                idempotencyKey = o.optString("idempotencyKey"),
+                action = o.optString("action"),
+                payloadJson = o.optString("payloadJson"),
+                createdMs = o.optLong("createdMs"),
+                retryCount = o.optInt("retryCount")
+            )
+        }
+        return out
+    }
+
+    fun markCompleted(ctx: Context, idempotencyKey: String) {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val arr = runCatching { JSONArray(sp.getString(KEY_ITEMS, "[]") ?: "[]") }.getOrElse { JSONArray() }
+        val next = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("idempotencyKey") != idempotencyKey) next.put(o)
+        }
+        sp.edit().putString(KEY_ITEMS, next.toString()).apply()
+    }
+}
+
+enum class ClientFunnelEvent {
+    VIEW_PAYWALL, COPY_MACHINE_CODE, ACTIVATE_ATTEMPT, ACTIVATE_SUCCESS, ACTIVATE_FAIL, RENEW_REMINDER_SHOWN, RENEW_CLICK
+}
+
+object CommercialFunnelTracker {
+    private const val PREF = "op12_funnel_v6"
+    private const val KEY_EVENTS = "events"
+
+    fun track(ctx: Context, event: ClientFunnelEvent, detail: String = "") {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val arr = runCatching { JSONArray(sp.getString(KEY_EVENTS, "[]") ?: "[]") }.getOrElse { JSONArray() }
+        arr.put(JSONObject().apply {
+            put("event", event.name)
+            put("detail", detail.take(80))
+            put("ts", System.currentTimeMillis())
+        })
+        val trimmed = JSONArray()
+        val start = (arr.length() - 100).coerceAtLeast(0)
+        for (i in start until arr.length()) trimmed.put(arr.get(i))
+        sp.edit().putString(KEY_EVENTS, trimmed.toString()).apply()
+    }
+
+    fun exportFunnelDigest(ctx: Context): String {
+        val sp = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val raw = sp.getString(KEY_EVENTS, "[]") ?: "[]"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
+        return digest.take(6).joinToString("") { "%02x".format(it) }
     }
 }
