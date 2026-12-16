@@ -1,0 +1,68 @@
+name: Flagship Asset Audit and Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      img_size:
+        description: "Procedural PNG resolution (512 for fast check, 1536+ for heavy asset stage)"
+        required: false
+        default: "1024"
+  push:
+    branches: [ main, master ]
+
+jobs:
+  asset-audit-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Generate flagship vector & procedural assets
+        run: |
+          if [ -f "app/src/main/java/com/op12/governor/Op12AssetCatalog.kt" ]; then
+            APP_MODE="governor"
+          else
+            APP_MODE="keygen"
+          fi
+          IMG_SZ="${{ github.event.inputs.img_size || '512' }}"
+          python3 scripts/generate_flagship_assets.py \
+            --app "$APP_MODE" \
+            --out app \
+            --img-size "$IMG_SZ" \
+            --illustrations 60 \
+            --textures 24
+
+      - name: Audit generated assets and Kotlin references
+        run: |
+          python3 scripts/audit_assets_and_apk.py \
+            --module app \
+            --min-icons 600 \
+            --min-illus 60 \
+            --min-comps 120
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Release APK
+        run: chmod +x gradlew && ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Audit APK section size breakdown
+        run: |
+          APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          python3 scripts/audit_assets_and_apk.py \
+            --module app \
+            --apk "$APK_FILE" \
+            --min-icons 600 \
+            --min-illus 60 \
+            --min-comps 120
