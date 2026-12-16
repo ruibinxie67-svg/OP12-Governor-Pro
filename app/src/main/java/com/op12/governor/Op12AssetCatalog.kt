@@ -7,7 +7,7 @@ import org.json.JSONObject
 
 /**
  * OP12 Governor Pro — Local-Heavy Asset Catalog & Runtime Reference Wiring.
- * Connects generated res/drawable vector icons and assets/* packs to Compose UI
+ * Connects generated res/drawable vector icons and assets directory packs to Compose UI
  * so zero generated assets remain unreferenced.
  */
 object Op12AssetCatalog {
