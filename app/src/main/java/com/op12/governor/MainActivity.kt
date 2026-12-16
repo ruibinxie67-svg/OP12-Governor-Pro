@@ -60,6 +60,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -750,7 +751,8 @@ private fun MainCockpitApp(
             var optDialogPct by remember { mutableIntStateOf(0) }
             if (cloudStatus.optionalUpdateAvailable() && dismissedUpdateVer != cloudStatus.policy.latestVersionCode) {
                 AlertDialog(
-                    onDismissRequest = { if (!optDialogDownloading) dismissedUpdateVer = cloudStatus.policy.latestVersionCode },
+                    onDismissRequest = { /* 禁止点击弹窗外部误触关闭，仅允许点击“稍后再说”或“立即更新” */ },
+                    properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false),
                     containerColor = Color(0xFF0E1729),
                     title = {
                         Text(
@@ -1638,6 +1640,7 @@ private fun FluidSyncPill(
     cloudStatus: CloudStatus,
     onRefresh: () -> Unit
 ) {
+    var expanded by remember { mutableStateOf(false) }
     val inf = rememberInfiniteTransition(label = "op12Fluid")
     val pulse by inf.animateFloat(
         initialValue = 0.85f,
@@ -1654,61 +1657,106 @@ private fun FluidSyncPill(
     val dotColor = when {
         cloudStatus.realtimeChannelOk -> MintNeon
         cloudStatus.online -> CyanNeon
-        else -> AmberWarn
+        else -> AmberNeon
     }
     val borderBrush = Brush.linearGradient(
-        listOf(dotColor.copy(alpha = 0.45f), Color.White.copy(alpha = 0.08f))
+        listOf(dotColor.copy(alpha = 0.48f), Color.White.copy(alpha = 0.08f))
     )
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 4.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF0E1729).copy(alpha = 0.78f))
-            .border(0.65.dp, borderBrush, CircleShape)
-            .clickable(onClick = onRefresh)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+            .clip(RoundedCornerShape(20.dp))
+            .background(Color(0xFF0E1729).copy(alpha = 0.82f))
+            .border(0.65.dp, borderBrush, RoundedCornerShape(20.dp))
+            .clickable { expanded = !expanded }
+            .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(13.dp)) {
-                if (cloudStatus.online) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.size(13.dp)) {
+                    if (cloudStatus.online) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .scale(pulse)
+                                .alpha(0.32f)
+                                .clip(CircleShape)
+                                .background(dotColor)
+                        )
+                    }
                     Box(
                         modifier = Modifier
-                            .size(9.dp)
-                            .scale(pulse)
-                            .alpha(0.32f)
+                            .size(6.5.dp)
                             .clip(CircleShape)
                             .background(dotColor)
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .size(6.5.dp)
-                        .clip(CircleShape)
-                        .background(dotColor)
+                Spacer(Modifier.width(7.dp))
+                val srcLabel = cloudStatus.timeSource.ifBlank { if (cloudStatus.online) "多通道并发" else "离线核验" }
+                val msLabel = if (cloudStatus.syncLatencyMs > 0L) " · ${cloudStatus.syncLatencyMs}ms" else ""
+                val rtLabel = if (cloudStatus.realtimeChannelOk) " · 实时直连" else ""
+                Text(
+                    text = "流体云 · $srcLabel$msLabel$rtLabel",
+                    color = TextBright,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
                 )
             }
-            Spacer(Modifier.width(7.dp))
-            val srcLabel = cloudStatus.timeSource.ifBlank { if (cloudStatus.online) "多通道并发" else "离线核验" }
-            val msLabel = if (cloudStatus.syncLatencyMs > 0L) " · ${cloudStatus.syncLatencyMs}ms" else ""
-            val rtLabel = if (cloudStatus.realtimeChannelOk) " · 实时直连" else ""
-            Text(
-                text = "流体云 · $srcLabel$msLabel$rtLabel",
-                color = TextBright,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "刷新云端",
+                    tint = CyanNeon,
+                    modifier = Modifier
+                        .size(15.dp)
+                        .rotate(if (cloudStatus.checking) spin else 0f)
+                        .clickable { onRefresh() }
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = TextDim,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
         }
-        Icon(
-            imageVector = Icons.Rounded.Refresh,
-            contentDescription = "刷新云端",
-            tint = CyanNeon,
-            modifier = Modifier
-                .size(14.dp)
-                .rotate(if (cloudStatus.checking) spin else 0f)
-        )
+        AnimatedVisibility(visible = expanded) {
+            Column(modifier = Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "内置四线并发：Upstash 直连 · CF Workers · Gitee 镜像 · GitHub 主库",
+                    fontSize = 10.sp,
+                    color = TextSub
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (cloudStatus.online) "状态: 在线竞速已锚定 (${cloudStatus.syncLatencyMs}ms)" else "状态: 待重连 (${cloudStatus.error.ifBlank { "离线" }})",
+                        fontSize = 10.sp,
+                        color = dotColor,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "极速重连",
+                        fontSize = 10.5.sp,
+                        color = CyanNeon,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(CyanNeon.copy(alpha = 0.16f))
+                            .clickable { onRefresh() }
+                            .padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
     }
 }
