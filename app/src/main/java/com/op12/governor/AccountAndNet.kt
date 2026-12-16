@@ -75,7 +75,8 @@ data class CloudPolicy(
     val updateEnabled: Boolean = true,
     val expOverrides: Map<String, Long> = emptyMap(),
     val pausedNonces: Set<String> = emptySet(),
-    val remoteCommands: Map<String, String> = emptyMap()
+    val remoteCommands: Map<String, String> = emptyMap(),
+    val whitelistMachines: Set<String> = emptySet()
 )
 
 data class CloudStatus(
@@ -464,40 +465,62 @@ object CloudChecker {
         }.getOrNull()
     }
 
-    private suspend fun raceMirrorsFast(): Triple<CloudPolicy, Long, String>? = coroutineScope {
+    private suspend fun raceMirrorsFast(ctx: Context? = null): Triple<CloudPolicy, Long, String>? = coroutineScope {
+        val candidates = POLICY_MIRRORS.filter { CloudCircuitRegistry.canAttempt(it) }.ifEmpty { POLICY_MIRRORS }
         val winner = CompletableDeferred<Triple<CloudPolicy, Long, String>?>()
-        val remaining = AtomicInteger(POLICY_MIRRORS.size)
-        val jobs = POLICY_MIRRORS.map { mirror ->
+        val remaining = AtomicInteger(candidates.size)
+        val jobs = candidates.map { mirror ->
             launch(Dispatchers.IO) {
+                val tStart = System.currentTimeMillis()
                 val res = runCatching {
-                    val url = URL("$mirror?t=${System.currentTimeMillis()}")
+                    val cachedEtag = CloudCircuitRegistry.getEtag(mirror)
+                    val url = URL(mirror)
                     val conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 1800
                         readTimeout = 2200
                         useCaches = false
-                        setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
-                        setRequestProperty("Pragma", "no-cache")
+                        setRequestProperty("Cache-Control", "no-cache")
                         setRequestProperty("User-Agent", "OP12-Governor-Pro/${BuildConfig.VERSION_NAME}")
+                        if (!cachedEtag.isNullOrBlank()) {
+                            setRequestProperty("If-None-Match", cachedEtag)
+                        }
                     }
                     val code = conn.responseCode
+                    val sec = conn.date / 1000L
+                    if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                        val cachedBody = CloudCircuitRegistry.getCachedBody(mirror)
+                        conn.disconnect()
+                        if (!cachedBody.isNullOrBlank()) {
+                            CloudCircuitRegistry.recordSuccess(mirror, System.currentTimeMillis() - tStart, is304 = true)
+                            ctx?.let { QuotaBudgetManager.recordRequest(it, savedBy304 = true) }
+                            return@runCatching Triple(parsePolicy(cachedBody), sec, "Cloud-304")
+                        }
+                        error("304无本地缓存")
+                    }
                     if (code !in 200..299) {
                         conn.disconnect()
                         error("HTTP $code")
                     }
+                    val etag = conn.getHeaderField("ETag")
                     val body = conn.inputStream.bufferedReader().readText()
-                    val sec = conn.date / 1000L
                     conn.disconnect()
                     val parsed = parsePolicy(body)
                     if (parsed.updatedAt > 0L && parsed.updatedAt < lastAppliedUpdatedAt) {
                         error("CDN缓存版本过旧")
                     }
+                    CloudCircuitRegistry.saveConditionalResponse(mirror, etag, body)
+                    CloudCircuitRegistry.recordSuccess(mirror, System.currentTimeMillis() - tStart, is304 = false)
+                    ctx?.let { QuotaBudgetManager.recordRequest(it, savedBy304 = false) }
                     Triple(parsed, sec, "Cloud")
                 }
                 if (res.isSuccess) {
                     winner.complete(res.getOrThrow())
-                } else if (remaining.decrementAndGet() == 0) {
-                    winner.complete(null)
+                } else {
+                    CloudCircuitRegistry.recordFailure(mirror)
+                    if (remaining.decrementAndGet() == 0) {
+                        winner.complete(null)
+                    }
                 }
             }
         }
@@ -532,7 +555,7 @@ object CloudChecker {
                 res
             }
             val timeFastJob = async { fetchFallbackNetTimeSecFast() }
-            val mirrorRaceJob = async { raceMirrorsFast() }
+            val mirrorRaceJob = async { raceMirrorsFast(ctx) }
 
             val upstashFast = upstashFastJob.await()
             if (upstashFast != null) {
@@ -971,6 +994,11 @@ object CloudChecker {
                         put(k.trim().uppercase(), rc.optString(k, ""))
                     }
                 }
+            },
+            whitelistMachines = buildSet {
+                obj.optJSONArray("whitelistMachines")?.let { arr ->
+                    for (i in 0 until arr.length()) arr.optString(i).trim().uppercase().takeIf { it.isNotEmpty() }?.let { add(it) }
+                }
             }
         )
     }
@@ -1289,5 +1317,71 @@ object CommercialFunnelTracker {
         val raw = sp.getString(KEY_EVENTS, "[]") ?: "[]"
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
         return digest.take(6).joinToString("") { "%02x".format(it) }
+    }
+}
+
+// ==================== PHASE 3 COMMERCIAL OPS & SELF-HEALING (MERGED) ====================
+
+object OfflineQueueAutoReplay {
+    private const val MAX_RETRIES = 5
+
+    fun incrementRetry(ctx: Context, idempotencyKey: String) {
+        val sp = ctx.getSharedPreferences("op12_offline_queue", Context.MODE_PRIVATE)
+        val arr = runCatching { JSONArray(sp.getString("queue_items", "[]") ?: "[]") }.getOrElse { JSONArray() }
+        val next = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("idempotencyKey") == idempotencyKey) {
+                val r = o.optInt("retryCount", 0) + 1
+                if (r < MAX_RETRIES) {
+                    o.put("retryCount", r)
+                    next.put(o)
+                }
+            } else {
+                next.put(o)
+            }
+        }
+        sp.edit().putString("queue_items", next.toString()).apply()
+    }
+
+    suspend fun flushPending(
+        ctx: Context,
+        telemetryUrl: String,
+        telemetryAnonKey: String,
+        info: LicenseInfo,
+        machineCode: String
+    ): Int {
+        if (telemetryUrl.isBlank() || machineCode.isBlank()) return 0
+        val items = OfflineSyncQueue.pendingItems(ctx)
+        var replayed = 0
+        for (item in items) {
+            if (item.action == "ACTIVATION_REPORT") {
+                val res = CloudChecker.reportActivation(telemetryUrl, telemetryAnonKey, info, machineCode)
+                if (res.isSuccess) {
+                    OfflineSyncQueue.markCompleted(ctx, item.idempotencyKey)
+                    replayed++
+                } else {
+                    incrementRetry(ctx, item.idempotencyKey)
+                }
+            } else {
+                OfflineSyncQueue.markCompleted(ctx, item.idempotencyKey)
+            }
+        }
+        return replayed
+    }
+}
+
+object CloudFaultSimulator {
+    fun runSelfHealingCheck(): String {
+        val testId = "diag_fault_probe"
+        CloudCircuitRegistry.recordFailure(testId, nowMs = 1_000L)
+        CloudCircuitRegistry.recordFailure(testId, nowMs = 1_001L)
+        CloudCircuitRegistry.recordFailure(testId, nowMs = 1_002L)
+        val blocked = !CloudCircuitRegistry.canAttempt(testId, nowMs = 2_000L)
+        val halfOpen = CloudCircuitRegistry.canAttempt(testId, nowMs = 25_000L)
+        CloudCircuitRegistry.recordSuccess(testId, latencyMs = 42L, is304 = true)
+        val recovered = CloudCircuitRegistry.canAttempt(testId, nowMs = 26_000L)
+        val ok = blocked && halfOpen && recovered
+        return if (ok) "自愈正常(熔断→半开→恢复)" else "异常(b=$blocked,h=$halfOpen,r=$recovered)"
     }
 }
