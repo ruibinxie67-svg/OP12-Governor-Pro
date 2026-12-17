@@ -85,7 +85,8 @@ def audit_module(mod_root: pathlib.Path, min_icons: int, min_illus: int, min_com
     return errors
 
 
-def audit_apk(apk_path: pathlib.Path):
+def audit_apk(apk_path: pathlib.Path, min_apk_assets_mb: float = 0.0) -> list:
+    errors = []
     buckets = {
         "classes.dex": 0,
         "resources.arsc": 0,
@@ -115,9 +116,17 @@ def audit_apk(apk_path: pathlib.Path):
                 buckets["META-INF/"] += sz
             else:
                 buckets["other"] += sz
-    print(f"[AUDIT_APK] apk={apk_path} total_uncompressed_mb={total / (1024 * 1024):.2f}")
+    apk_file_mb = apk_path.stat().st_size / (1024 * 1024)
+    assets_mb = buckets["assets/"] / (1024 * 1024)
+    print(f"[AUDIT_APK] apk={apk_path} file_mb={apk_file_mb:.2f} total_uncompressed_mb={total / (1024 * 1024):.2f}")
     for k, v in buckets.items():
         print(f"  - {k}: {v / (1024 * 1024):.2f} MB ({v} bytes)")
+    if min_apk_assets_mb > 0.0 and assets_mb < min_apk_assets_mb:
+        errors.append(
+            f"APK assets/ size {assets_mb:.2f} MB < required {min_apk_assets_mb:.2f} MB "
+            f"(apk_file={apk_file_mb:.2f} MB) — refusing to publish stripped APK!"
+        )
+    return errors
 
 
 def main():
@@ -128,13 +137,14 @@ def main():
     parser.add_argument("--min-illus", type=int, default=60)
     parser.add_argument("--min-comps", type=int, default=120)
     parser.add_argument("--min-mb", type=float, default=0.0)
+    parser.add_argument("--min-apk-assets-mb", type=float, default=0.0)
     args = parser.parse_args()
 
     errs = audit_module(pathlib.Path(args.module), args.min_icons, args.min_illus, args.min_comps, args.min_mb)
     if args.apk:
         ap = pathlib.Path(args.apk)
         if ap.exists():
-            audit_apk(ap)
+            errs.extend(audit_apk(ap, min_apk_assets_mb=args.min_apk_assets_mb))
         else:
             errs.append(f"APK not found: {ap}")
     if errs:
