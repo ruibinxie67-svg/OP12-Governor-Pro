@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       img_size:
-        description: "Procedural PNG resolution (512 for fast check, 1536+ for heavy asset stage)"
+        description: "Procedural PNG resolution (512 fast, 1024 standard, 1536+ heavy asset stage)"
         required: false
         default: "1024"
+      download_fonts:
+        description: "Download 6 distinct static Noto Sans SC OTF weights (true/false)"
+        required: false
+        default: "true"
   push:
     branches: [ main, master ]
 
@@ -35,13 +39,24 @@ jobs:
           else
             APP_MODE="keygen"
           fi
-          IMG_SZ="${{ github.event.inputs.img_size || '512' }}"
+          IMG_SZ="${{ github.event.inputs.img_size || '1024' }}"
           python3 scripts/generate_flagship_assets.py \
             --app "$APP_MODE" \
             --out app \
             --img-size "$IMG_SZ" \
             --illustrations 60 \
             --textures 24
+
+      - name: Provision 6-weight static CJK+Latin local fonts
+        run: |
+          if [ -f "scripts/provision_fonts.py" ]; then
+            DL_FLAG="${{ github.event.inputs.download_fonts || 'true' }}"
+            if [ "$DL_FLAG" = "true" ]; then
+              python3 scripts/provision_fonts.py --module app --download --require-files
+            else
+              python3 scripts/provision_fonts.py --module app
+            fi
+          fi
 
       - name: Audit generated assets and Kotlin references
         run: |
