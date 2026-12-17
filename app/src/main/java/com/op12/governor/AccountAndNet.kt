@@ -172,7 +172,7 @@ object SecurityShield {
         if (Debug.isDebuggerConnected() || Debug.waitingForDebugger()) {
             return "检测到调试器连接"
         }
-        if ((ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+        if ((ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 && !BuildConfig.DEBUG) {
             return "检测到可调试标记篡改"
         }
         val tracerPid = runCatching {
@@ -183,7 +183,7 @@ object SecurityShield {
         if (tracerPid > 0) {
             return "检测到进程被外部 Tracer($tracerPid) 附加"
         }
-        val badHooks = listOf("frida", "gadget", "xposed", "lsposed", "substrate")
+        val badHooks = listOf("frida", "gadget", "substrate")
         val hookFound = runCatching {
             File("/proc/self/maps").bufferedReader().useLines { lines ->
                 lines.firstOrNull { line ->
@@ -324,7 +324,7 @@ object LicenseGuard {
         if (info.nonce.isNotEmpty() && info.nonce.uppercase() in cloudStatus.policy.pausedNonces) {
             return LicenseInfo(valid = false, error = "该卡密当前处于暂停状态，暂无法激活")
         }
-        prefs(ctx).edit().putString(KEY_SIG, clean).apply()
+        prefs(ctx).edit().putString(KEY_SIG, clean).commit()
         return info
     }
 
