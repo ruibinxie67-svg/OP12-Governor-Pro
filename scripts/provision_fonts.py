@@ -10,6 +10,8 @@ under src/main/assets/fonts/:
   - OP12Sans-Bold.otf      (weight 700)
   - OP12Sans-Black.otf     (weight 900)
 Every weight maps to a distinct upstream binary so SHA-256 hashes never collide.
+When asset_manifest.json exists, updates font_metrics.json hash and registers all
+present font files so downstream asset audits stay strictly consistent.
 """
 import argparse
 import hashlib
@@ -36,7 +38,7 @@ def download_with_fallback(urls: list[str], timeout_sec: int = 60) -> tuple[byte
     last_err = "unknown"
     for url in urls:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "OP12-Font-Provisioner/2.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "OP12-Font-Provisioner/2.1"})
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                 blob = resp.read()
             if len(blob) > 16384:
@@ -45,6 +47,45 @@ def download_with_fallback(urls: list[str], timeout_sec: int = 60) -> tuple[byte
         except Exception as exc:
             last_err = f"download_failed:{type(exc).__name__}"
     return None, last_err
+
+
+def sync_asset_manifest(mod_root: pathlib.Path, metrics_bytes: bytes, weights_out: list[dict]) -> None:
+    manifest_path = mod_root / "src" / "main" / "assets" / "asset_manifest.json"
+    if not manifest_path.exists():
+        return
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    ref_class = manifest.get("ref_class", "Op12AssetCatalog")
+    metrics_rel = "src/main/assets/fonts/font_metrics.json"
+    metrics_ref = f"{ref_class}.FONT_METRICS_PATH"
+
+    items = [
+        it for it in manifest.get("items", [])
+        if it.get("type") != "font_otf" and it.get("path") != metrics_rel
+    ]
+    items.append({
+        "path": metrics_rel,
+        "type": "font_metrics",
+        "size_bytes": len(metrics_bytes),
+        "sha256": sha256_bytes(metrics_bytes),
+        "ref": metrics_ref,
+    })
+    for w in weights_out:
+        if w["size_bytes"] > 0 and w["sha256"]:
+            items.append({
+                "path": f"src/main/assets/fonts/{w['file']}",
+                "type": "font_otf",
+                "size_bytes": w["size_bytes"],
+                "sha256": w["sha256"],
+                "ref": metrics_ref,
+            })
+
+    total_bytes = sum(int(it.get("size_bytes", 0)) for it in items)
+    manifest["items"] = items
+    manifest["total_assets"] = len(items)
+    manifest["total_bytes"] = total_bytes
+    manifest["total_mb"] = round(total_bytes / (1024 * 1024), 3)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"[MANIFEST_SYNC] updated={manifest_path} assets={len(items)} total_mb={manifest['total_mb']}")
 
 
 def provision_fonts(mod_root: pathlib.Path, do_download: bool, require_files: bool) -> int:
@@ -103,7 +144,9 @@ def provision_fonts(mod_root: pathlib.Path, do_download: bool, require_files: bo
         "total_font_mb": round(total_bytes / (1024 * 1024), 3),
         "weights": weights_out,
     }
-    metrics_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
+    metrics_bytes = json.dumps(spec, ensure_ascii=False, indent=2).encode("utf-8")
+    metrics_path.write_bytes(metrics_bytes)
+    sync_asset_manifest(mod_root, metrics_bytes, weights_out)
     print(
         f"[FONT_AUDIT] module={mod_root} weights={len(weights_out)} "
         f"present={len(weights_out) - missing} missing={missing} "
