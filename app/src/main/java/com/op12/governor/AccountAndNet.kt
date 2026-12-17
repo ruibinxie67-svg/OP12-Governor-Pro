@@ -142,7 +142,7 @@ data class LicenseInfo(
         if (!valid) return true
         val eff = effectiveExpSec(policy, machineCode)
         if (eff == 0L) return false
-        if (netTimeSec <= 0L) return true
+        if (netTimeSec <= 0L) return false
         return netTimeSec > eff
     }
 
@@ -674,11 +674,14 @@ object CloudChecker {
         channels.forEach { (cleanBase, key) ->
             bgScope.launch {
                 val res = claimSingleChannel(cleanBase, key, nonce, machineCode)
-                if (res.isFailure) {
-                    firstResult.complete(res)
-                } else {
-                    remaining.decrementAndGet()
+                if (res.isSuccess) {
                     firstResult.complete(Result.success(Unit))
+                } else {
+                    val isHardConflict = isUpstash(cleanBase) &&
+                        (res.exceptionOrNull()?.message?.contains("其他设备") == true)
+                    if (isHardConflict || remaining.decrementAndGet() == 0) {
+                        firstResult.complete(res)
+                    }
                 }
             }
         }
