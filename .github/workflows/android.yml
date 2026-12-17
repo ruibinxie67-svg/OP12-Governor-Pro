@@ -4,6 +4,15 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      img_size:
+        description: "Procedural PNG resolution (1024 standard ~68MB assets, 1536+ heavy stage)"
+        required: false
+        default: "1024"
+      download_fonts:
+        description: "Download 6 distinct static Noto Sans SC OTF weights (true/false)"
+        required: false
+        default: "true"
 
 permissions:
   contents: write
@@ -16,11 +25,43 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Generate flagship vector & procedural assets
+        run: |
+          IMG_SZ="${{ github.event.inputs.img_size || '1024' }}"
+          python3 scripts/generate_flagship_assets.py \
+            --app governor \
+            --out app \
+            --img-size "$IMG_SZ" \
+            --illustrations 60 \
+            --textures 24
+
+      - name: Provision 6-weight static CJK+Latin local fonts
+        run: |
+          DL_FLAG="${{ github.event.inputs.download_fonts || 'true' }}"
+          if [ "$DL_FLAG" = "true" ]; then
+            python3 scripts/provision_fonts.py --module app --download --require-files
+          else
+            python3 scripts/provision_fonts.py --module app
+          fi
+
+      - name: Audit generated assets and Kotlin references
+        run: |
+          python3 scripts/audit_assets_and_apk.py \
+            --module app \
+            --min-icons 600 \
+            --min-illus 60 \
+            --min-comps 120
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -34,46 +75,7 @@ jobs:
           if [ -n "$SECRET_JKS" ]; then
             echo "$SECRET_JKS" | base64 -d > app/release.jks
           else
-            cat << 'KEYSTORE_END' | base64 -d > app/release.jks
-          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
-          KEYSTORE_END
+            echo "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" | base64 -d > app/release.jks
           fi
 
       - name: Build Signed Release APK
@@ -84,6 +86,17 @@ jobs:
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
           "$APKSIGNER" verify --verbose app/build/outputs/apk/release/app-release.apk
           cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/OP12-Governor-Pro.apk
+
+      - name: Audit Release APK section size breakdown
+        run: |
+          python3 scripts/audit_assets_and_apk.py \
+            --module app \
+            --apk app/build/outputs/apk/release/OP12-Governor-Pro.apk \
+            --min-icons 600 \
+            --min-illus 60 \
+            --min-comps 120 \
+            --min-mb 40 \
+            --min-apk-assets-mb 40
 
       - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
