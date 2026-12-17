@@ -8,6 +8,7 @@ import android.content.Context
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -208,13 +209,16 @@ fun OP12GovernorRoot() {
     }
 
     val nowCheckSec = cloudStatus.currentNetTimeSec()
-    val gateReady = threatMsg == null &&
-        (!cloudStatus.online || (
-            !cloudStatus.policy.maintenanceMode &&
-            !cloudStatus.forceUpdateRequiredFor(LicenseGuard.getMachineCode(ctx))
-        )) &&
-        licenseInfo.valid &&
-        (nowCheckSec <= 0L || !licenseInfo.isExpiredAt(nowCheckSec, cloudStatus.policy, LicenseGuard.getMachineCode(ctx)))
+    val currentMachineCode = LicenseGuard.getMachineCode(ctx)
+    val gateBlockReason = when {
+        threatMsg != null -> "安全拦截：$threatMsg"
+        cloudStatus.online && cloudStatus.policy.maintenanceMode -> "云端维护模式已开启，暂无法进入"
+        cloudStatus.online && cloudStatus.forceUpdateRequiredFor(currentMachineCode) -> "需更新至 v${cloudStatus.policy.latestVersionName} 后进入"
+        !licenseInfo.valid -> licenseInfo.error.ifBlank { "尚未完成卡密验签" }
+        nowCheckSec > 0L && licenseInfo.isExpiredAt(nowCheckSec, cloudStatus.policy, currentMachineCode) -> "该卡密已过期（公网时间核验）"
+        else -> null
+    }
+    val gateReady = gateBlockReason == null
 
     AnimatedContent(
         targetState = when {
@@ -659,7 +663,18 @@ private fun SecurityAndNetGateScreen(
                                     val tUrl = cloudStatus.policy.telemetryUrl.ifBlank { cached.first }
                                     val tKey = cloudStatus.policy.telemetryAnonKey.ifBlank { cached.second }
                                     LocalVaultDb.appendLog(ctx, "INFO", "ACTIVATE", "本地ECDSA验签通过 tier=${res.tierLabel}")
-                                    errorMsg = ""
+                                    val postReason = when {
+                                        threatMsg != null -> "验签已通过，但被安全检测拦截：$threatMsg"
+                                        cloudStatus.online && cloudStatus.policy.maintenanceMode -> "验签已通过，但云端正在维护中"
+                                        cloudStatus.online && cloudStatus.forceUpdateRequiredFor(machineCode) -> "验签已通过，但需先强制更新至 v${cloudStatus.policy.latestVersionName}"
+                                        else -> ""
+                                    }
+                                    errorMsg = postReason
+                                    Toast.makeText(
+                                        ctx,
+                                        if (postReason.isEmpty()) "验签通过，正在进入驾驶舱..." else postReason,
+                                        Toast.LENGTH_LONG
+                                    ).show()
                                     // Enter main UI immediately on verified token; enforce cloud bind check asynchronously with rollback on conflict
                                     onActivated(res)
                                     if (tUrl.isNotBlank()) {
