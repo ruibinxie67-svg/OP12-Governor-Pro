@@ -155,10 +155,13 @@ class MainActivity : ComponentActivity() {
                     onBackground = TextBright,
                     onSurface = TextBright,
                     onPrimary = Color.Black
-                )
+                ),
+                typography = Op12FlagshipTheme.typography(this@MainActivity)
             ) {
                 CompositionLocalProvider(LocalContentColor provides TextBright) {
-                    OP12GovernorRoot()
+                    Op12FlagshipBackdrop(sceneIndex = 0) {
+                        OP12GovernorRoot()
+                    }
                 }
             }
         }
@@ -206,9 +209,10 @@ fun OP12GovernorRoot() {
 
     val nowCheckSec = cloudStatus.currentNetTimeSec()
     val gateReady = threatMsg == null &&
-        cloudStatus.online &&
-        !cloudStatus.policy.maintenanceMode &&
-        !cloudStatus.forceUpdateRequiredFor(LicenseGuard.getMachineCode(ctx)) &&
+        (!cloudStatus.online || (
+            !cloudStatus.policy.maintenanceMode &&
+            !cloudStatus.forceUpdateRequiredFor(LicenseGuard.getMachineCode(ctx))
+        )) &&
         licenseInfo.valid &&
         (nowCheckSec <= 0L || !licenseInfo.isExpiredAt(nowCheckSec, cloudStatus.policy, LicenseGuard.getMachineCode(ctx)))
 
