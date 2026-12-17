@@ -685,7 +685,18 @@ private fun SecurityAndNetGateScreen(
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = cdColor, contentColor = Color.Black)
                         ) {
-                            Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Op12AssetIcon(
+                                candidates = listOf(
+                                    "op12_ic_key_3d_active",
+                                    "op12_ic_key_fill_active",
+                                    "op12_ic_key_line_default",
+                                    "op12_ic_key_glass_default"
+                                ),
+                                fallback = Icons.Rounded.Key,
+                                tint = Color.Black,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(6.dp))
                             Text("验签解锁进入驾驶舱", fontWeight = FontWeight.ExtraBold)
                         }
@@ -1676,7 +1687,18 @@ private fun GuardScreen(
             GlassCard(glowAccent = MintNeon.copy(alpha = 0.45f)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = MintNeon, modifier = Modifier.size(18.dp))
+                        Op12AssetIcon(
+                            candidates = listOf(
+                                "op12_ic_shield_fill_active",
+                                "op12_ic_shield_glass_active",
+                                "op12_ic_shield_line_default",
+                                "op12_ic_shield_duotone_warning"
+                            ),
+                            fallback = Icons.Rounded.VerifiedUser,
+                            tint = MintNeon,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
                         Spacer(Modifier.width(6.dp))
                         Text("授权状态", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
                     }
@@ -1970,12 +1992,18 @@ private fun FluidSyncPill(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "刷新云端",
+                Op12AssetIcon(
+                    candidates = listOf(
+                        "op12_ic_refresh_glass_active",
+                        "op12_ic_refresh_line_default",
+                        "op12_ic_refresh_fill_active",
+                        "op12_ic_refresh_duotone_warning"
+                    ),
+                    fallback = Icons.Rounded.Refresh,
                     tint = CyanNeon,
+                    contentDescription = "刷新云端",
                     modifier = Modifier
-                        .size(15.dp)
+                        .size(16.dp)
                         .rotate(if (cloudStatus.checking) spin else 0f)
                         .clickable { onRefresh() }
                 )
@@ -2276,13 +2304,15 @@ fun LiquidGlassCard(
             glowAccent?.copy(alpha = 0.15f) ?: palette.glassBorderBottom
         )
     )
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(palette.glassSurface)
-            .border(width = 0.85.dp, brush = borderBrush, shape = shape)
-            .padding(contentPadding),
+    Op12TexturedGlassSurface(
+        modifier = modifier,
+        textureIndex = if (palette.isDark) 2 else 7,
+        shape = shape,
+        surfaceColor = palette.glassSurface,
+        borderWidth = 0.85.dp,
+        borderBrush = borderBrush,
+        textureAlpha = if (palette.isDark) 0.13f else 0.06f,
+        contentPadding = contentPadding,
         content = content
     )
 }
