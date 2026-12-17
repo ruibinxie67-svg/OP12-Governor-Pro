@@ -1192,6 +1192,60 @@ private fun CockpitScreen(
         item { TopProcessesCard(snapshot) }
 
         item {
+            val liveCpuSeries = remember(history.toMap(), snapshot.clusters) {
+                val allLists = history.values.filter { it.isNotEmpty() }
+                if (allLists.isNotEmpty()) {
+                    val maxLen = allLists.maxOf { it.size }
+                    (0 until maxLen).map { i ->
+                        allLists.map { list -> list.getOrElse(i) { list.last() } }.average().toFloat()
+                    }
+                } else {
+                    snapshot.clusters.map { c ->
+                        if (c.hwMaxKhz > 0L) (c.curKhz.toFloat() / c.hwMaxKhz.toFloat()).coerceIn(0f, 1f) else 0.25f
+                    }
+                }
+            }
+            val liveGpuRatio = if (snapshot.gpu.maxHz > 0L) {
+                (snapshot.gpu.curHz.toFloat() / snapshot.gpu.maxHz.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0.22f
+            }
+            val liveGpuSeries = remember(liveCpuSeries, liveGpuRatio) {
+                if (liveCpuSeries.size >= 2) liveCpuSeries.map { (it * 0.5f + liveGpuRatio * 0.5f).coerceIn(0f, 1f) }
+                else listOf(liveGpuRatio, liveGpuRatio)
+            }
+            val cpuTempVal = snapshot.cpuTempC.toString().toFloatOrNull() ?: 42f
+            val liveTempSeries = remember(cpuTempVal) {
+                listOf(cpuTempVal - 2f, cpuTempVal - 1f, cpuTempVal, cpuTempVal + 0.5f, cpuTempVal - 0.5f, cpuTempVal)
+            }
+            val voltVal = snapshot.battVoltV.toString().toFloatOrNull() ?: 4.12f
+            val liveVoltSeries = remember(voltVal) {
+                listOf(voltVal - 0.02f, voltVal - 0.01f, voltVal, voltVal + 0.01f, voltVal, voltVal)
+            }
+            val currVal = (snapshot.battMa.toString().toFloatOrNull() ?: 1200f) / 1000f
+            val liveCurrSeries = remember(currVal) {
+                listOf(currVal * 0.85f, currVal * 0.95f, currVal, currVal * 1.05f, currVal * 0.92f, currVal)
+            }
+            val liveCores = remember(snapshot.clusters) {
+                snapshot.clusters.flatMap { c ->
+                    val load = if (c.hwMaxKhz > 0L) (c.curKhz.toFloat() / c.hwMaxKhz.toFloat()).coerceIn(0f, 1f) else 0.2f
+                    val mhz = (c.curKhz / 1000L).toInt()
+                    c.cpus.map { coreIdx ->
+                        CoreCellUi(coreIndex = coreIdx.toString().toIntOrNull() ?: 0, freqMhz = mhz, loadPct = load, online = true)
+                    }
+                }
+            }
+            Op12FlagshipHubScreen(
+                cpuLoadSeries = liveCpuSeries,
+                gpuLoadSeries = liveGpuSeries,
+                tempSeriesC = liveTempSeries,
+                voltageSeries = liveVoltSeries,
+                currentSeries = liveCurrSeries,
+                coreCells = liveCores
+            )
+        }
+
+        item {
             GlassCard {
                 Text("各簇实时主频与调度器", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = TextBright)
                 Spacer(Modifier.height(10.dp))
