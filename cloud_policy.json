@@ -2,7 +2,7 @@
   "minVersionCode": 400,
   "latestVersionCode": 400,
   "latestVersionName": "4.0.0",
-  "updateUrl": "https:\/\/github.com\/ruibinxie67-svg\/OP12-Governor-Pro\/releases\/latest\/download\/OP12-Governor-Pro.apk",
+  "updateUrl": "https://github.com/ruibinxie67-svg/OP12-Governor-Pro/releases/latest/download/OP12-Governor-Pro.apk",
   "changelog": "v4.0.0 旗舰安全版：公网时间防改时校验、云端拉黑吊销、强制覆盖更新、实时卡密倒计时与 Top 进程监控。",
   "announcement": "",
   "maintenanceMode": false,
@@ -19,7 +19,7 @@
     "D9418FCC"
   ],
   "updatedAt": 1797529565,
-  "telemetryUrl": "https:\/\/alert-grubworm-255364.upstash.io|gitee:\/\/choujipaizhenghao\/op12|https:\/\/proud-cherry-33ad.ruibinxie67.workers.dev",
+  "telemetryUrl": "https://alert-grubworm-255364.upstash.io|gitee://choujipaizhenghao/op12|https://proud-cherry-33ad.ruibinxie67.workers.dev",
   "telemetryAnonKey": "gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA|caa64551b99a623f6b315ddfe42cb177|gQAAAAAAA-WEAAIgcDFhM2FkMWRjZWNlNzU0YzVhYWUyNTBjMjU1MDA2NzM0ZA",
   "updateEnabled": false,
   "expOverrides": {
@@ -36,5 +36,21 @@
   "hiddenMachines": [],
   "remoteCommands": {},
   "whitelistMachines": [],
-  "otaRolloutPercent": 100
+  "otaRolloutPercent": 100,
+  "nexaChannels": [
+    "https://27befaa3e2707d.app.lhr.life",
+    "https://40cda41164186e.app.lhr.life",
+    "https://74ab4bbb135f03.app.lhr.life",
+    "https://academics-guys-idle-private.trycloudflare.com",
+    "https://bb429bdc3ff81d.app.lhr.life",
+    "https://d1559a7c5733d5.app.lhr.life",
+    "https://distinguished-compiled-clinics-metropolitan.trycloudflare.com",
+    "https://e59fbb346ca497.app.lhr.life",
+    "https://genres-citations-broad-vids.trycloudflare.com",
+    "https://hydrocodone-simple-gold-mechanics.trycloudflare.com",
+    "https://manuals-spaces-lisa-thrown.trycloudflare.com",
+    "https://peripherals-general-generators-rom.trycloudflare.com",
+    "https://stocks-breakdown-accepting-effects.trycloudflare.com",
+    "https://subjective-vote-match-florist.trycloudflare.com"
+  ]
 }
